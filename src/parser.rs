@@ -206,11 +206,16 @@ pub(crate) struct Pair<'de> {
     pub status: ParseStatus,
 }
 
+/// The maximum nesting depth of arrays and objects: deeper JSON returns
+/// [`ErrorCode::RecursionLimitExceeded`] instead of overflowing the stack.
+pub(crate) const MAX_ALLOWED_DEPTH: u8 = u8::MAX;
+
 pub struct Parser<R> {
     pub read: R,
     error_index: usize,   // mark the error position
     nospace_bits: u64,    // SIMD marked nospace bitmap
     nospace_start: isize, // the start position of nospace_bits
+    remaining_depth: u8,  // shared by the serde visitors and the DOM parser
     pub(crate) cfg: DeserializeCfg,
 }
 
@@ -240,8 +245,24 @@ where
             error_index: usize::MAX,
             nospace_bits: 0,
             nospace_start: -128,
+            remaining_depth: MAX_ALLOWED_DEPTH,
             cfg: DeserializeCfg::default(),
         }
+    }
+
+    /// Enters a nested array or object, failing once [`MAX_ALLOWED_DEPTH`] is reached.
+    #[inline(always)]
+    pub(crate) fn enter_nested(&mut self) -> Result<()> {
+        if self.remaining_depth == 1 {
+            return perr!(self, RecursionLimitExceeded);
+        }
+        self.remaining_depth -= 1;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn leave_nested(&mut self) {
+        self.remaining_depth += 1;
     }
 
     pub fn offset(&self) -> usize {
@@ -425,7 +446,12 @@ where
         }
     }
 
-    fn parse_array<V>(&mut self, vis: &mut V, mut strbuf: Option<&mut Vec<u8>>) -> Result<()>
+    fn parse_array<V>(
+        &mut self,
+        vis: &mut V,
+        mut strbuf: Option<&mut Vec<u8>>,
+        depth: u8,
+    ) -> Result<()>
     where
         V: JsonVisitor<'de>,
     {
@@ -438,7 +464,7 @@ where
 
         let mut count = 0;
         loop {
-            self.dispatch_value(first, vis, &mut strbuf)?;
+            self.dispatch_value(first, vis, &mut strbuf, depth)?;
             count += 1;
             // Compact: u16 read for single-instruction matching
             let sep = self.read.peek_u16();
@@ -463,7 +489,12 @@ where
         }
     }
 
-    fn parse_object<V>(&mut self, vis: &mut V, mut strbuf: Option<&mut Vec<u8>>) -> Result<()>
+    fn parse_object<V>(
+        &mut self,
+        vis: &mut V,
+        mut strbuf: Option<&mut Vec<u8>>,
+        depth: u8,
+    ) -> Result<()>
     where
         V: JsonVisitor<'de>,
     {
@@ -501,13 +532,13 @@ where
             };
 
             // ---- parse value ----
-            self.dispatch_value(next, vis, &mut strbuf)?;
+            self.dispatch_value(next, vis, &mut strbuf, depth)?;
             count += 1;
 
             // ---- find separator: one u16 read to match `,"` or `}x` ----
             let sep = self.read.peek_u16();
             // Little-endian: `,"` = 0x222C, `}x` = (x << 8) | 0x7D
-            if sep == u16::from_le_bytes([b',', b'"']) {
+            if sep == u16::from_le_bytes(*b",\"") {
                 self.read.eat(2);
                 continue;
             }
@@ -536,6 +567,7 @@ where
         ch: Option<u8>,
         vis: &mut V,
         strbuf: &mut Option<&mut Vec<u8>>,
+        depth: u8,
     ) -> Result<()>
     where
         V: JsonVisitor<'de>,
@@ -543,8 +575,9 @@ where
         match ch {
             Some(c @ b'-' | c @ b'0'..=b'9') => self.parse_number_visit(c, vis, strbuf.is_none()),
             Some(b'"') => self.parse_string_visit(vis, strbuf.as_deref_mut()),
-            Some(b'{') => self.parse_object(vis, strbuf.as_deref_mut()),
-            Some(b'[') => self.parse_array(vis, strbuf.as_deref_mut()),
+            Some(b'{') if depth > 0 => self.parse_object(vis, strbuf.as_deref_mut(), depth - 1),
+            Some(b'[') if depth > 0 => self.parse_array(vis, strbuf.as_deref_mut(), depth - 1),
+            Some(b'{' | b'[') => perr!(self, RecursionLimitExceeded),
             Some(first) => self.parse_literal_visit(first, vis),
             None => perr!(self, EofWhileParsing),
         }
@@ -767,7 +800,9 @@ where
     {
         check_visit!(self, vis.visit_dom_start())?;
         let ch = self.skip_space();
-        self.dispatch_value(ch, vis, &mut strbuf)?;
+        // The depth is passed down the recursion, which keeps it in a register.
+        let depth = self.remaining_depth - 1;
+        self.dispatch_value(ch, vis, &mut strbuf, depth)?;
         check_visit!(self, vis.visit_dom_end())
     }
 
@@ -1225,51 +1260,89 @@ where
         }
     }
 
-    #[inline(always)]
-    fn skip_object(&mut self) -> Result<()> {
-        match self.skip_space() {
-            Some(b'}') => return Ok(()),
-            Some(b'"') => {}
-            None => return perr!(self, EofWhileParsing),
-            Some(_) => return perr!(self, ExpectObjectKeyOrEnd),
-        }
-
+    // Keep ancestor containers on the heap, not the call stack. A raw or ignored
+    // value may be deeper than a typed DTO without materializing nested values.
+    fn skip_container_checked(&mut self, opening: u8) -> Result<()> {
+        let mut parents = Vec::new();
+        let mut enclosing = None;
+        let mut ch = opening;
         loop {
-            self.skip_string()?;
-            self.parse_object_clo()?;
-            self.skip_one(true)?;
-
-            match self.skip_space() {
-                Some(b'}') => return Ok(()),
-                Some(b',') => match self.skip_space() {
-                    Some(b'"') => continue,
-                    _ => return perr!(self, ExpectObjectKeyOrEnd),
+            let entered = match ch {
+                b'[' | b'{' => {
+                    parents.extend(enclosing.take());
+                    Some(ch)
+                }
+                b'"' => {
+                    self.skip_string()?;
+                    None
+                }
+                b'-' | b'0'..=b'9' => {
+                    self.skip_number(ch)?;
+                    None
+                }
+                b't' => {
+                    self.parse_literal("rue")?;
+                    None
+                }
+                b'f' => {
+                    self.parse_literal("alse")?;
+                    None
+                }
+                b'n' => {
+                    self.parse_literal("ull")?;
+                    None
+                }
+                _ => return perr!(self, InvalidJsonValue),
+            };
+            let (mut after_value, mut container) = match entered {
+                Some(container) => (false, container),
+                None => match enclosing.take() {
+                    Some(container) => (true, container),
+                    None => return Ok(()),
                 },
-                None => return perr!(self, EofWhileParsing),
-                Some(_) => return perr!(self, ExpectedObjectCommaOrEnd),
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn skip_array(&mut self) -> Result<()> {
-        match self.skip_space_peek() {
-            Some(b']') => {
+            };
+            loop {
+                match self.skip_space_peek() {
+                    Some(b',') if after_value => {
+                        self.read.eat(1);
+                        break;
+                    }
+                    Some(b']') if container == b'[' => {}
+                    Some(b'}') if container == b'{' => {}
+                    Some(_) if !after_value => break,
+                    Some(_) => {
+                        return perr!(
+                            self,
+                            if container == b'[' {
+                                ExpectedArrayCommaOrEnd
+                            } else {
+                                ExpectedObjectCommaOrEnd
+                            }
+                        );
+                    }
+                    None => return perr!(self, EofWhileParsing),
+                }
                 self.read.eat(1);
-                return Ok(());
+                container = match parents.pop() {
+                    Some(container) => container,
+                    None => return Ok(()),
+                };
+                after_value = true;
             }
-            None => return perr!(self, EofWhileParsing),
-            _ => {}
-        }
-
-        loop {
-            self.skip_one(true)?;
-            match self.skip_space() {
-                Some(b']') => return Ok(()),
-                Some(b',') => continue,
+            if container == b'{' {
+                match self.skip_space() {
+                    Some(b'"') => {}
+                    Some(_) => return perr!(self, ExpectObjectKeyOrEnd),
+                    None => return perr!(self, EofWhileParsing),
+                }
+                self.skip_string()?;
+                self.parse_object_clo()?;
+            }
+            enclosing = Some(container);
+            ch = match self.skip_space() {
+                Some(ch) => ch,
                 None => return perr!(self, EofWhileParsing),
-                _ => return perr!(self, ExpectedArrayCommaOrEnd),
-            }
+            };
         }
     }
 
@@ -1321,7 +1394,10 @@ where
         perr!(self, EofWhileParsing)
     }
 
-    #[inline(always)]
+    // SIMD whitespace scanning has a large frame without optimizations. Avoid forcing that
+    // frame into every recursive serde visitor in debug builds; keep release inlining unchanged.
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn skip_space(&mut self) -> Option<u8> {
         let reader = &mut self.read;
         // fast path 1: for nospace or single space
@@ -1404,7 +1480,7 @@ where
 
     #[inline(always)]
     fn skip_number_unsafe(&mut self) -> Result<()> {
-        let _ = self.get_next_token([b']', b'}', b','], 0);
+        let _ = self.get_next_token(*b"]},", 0);
         Ok(())
     }
 
@@ -1578,14 +1654,14 @@ where
             }
             b'{' => {
                 if checked {
-                    self.skip_object()
+                    self.skip_container_checked(b'{')
                 } else {
                     self.skip_container(b'{', b'}')
                 }
             }
             b'[' => {
                 if checked {
-                    self.skip_array()
+                    self.skip_container_checked(b'[')
                 } else {
                     self.skip_container(b'[', b']')
                 }
@@ -1640,7 +1716,7 @@ where
         }
 
         // deal with the empty object
-        match self.get_next_token([b'"', b'}'], 1) {
+        match self.get_next_token(*b"\"}", 1) {
             Some(b'"') => {}
             Some(b'}') => return perr!(self, GetInEmptyObject),
             None => return perr!(self, EofWhileParsing),
@@ -1677,7 +1753,7 @@ where
                     _ => {}
                 };
                 // optimize: direct find the next quote of key or object ending
-                match self.get_next_token([b'"', b'}'], 1) {
+                match self.get_next_token(*b"\"}", 1) {
                     Some(b'"') => continue,
                     Some(b'}') => return perr!(self, GetUnknownKeyInObject),
                     None => return perr!(self, EofWhileParsing),
@@ -1733,7 +1809,7 @@ where
                     _ => {}
                 };
                 // optimize: direct find the next token
-                match self.get_next_token([b']', b','], 1) {
+                match self.get_next_token(*b"],", 1) {
                     Some(b']') => return perr!(self, GetIndexOutOfArray),
                     Some(b',') => {
                         count -= 1;
@@ -1826,7 +1902,10 @@ where
         remain: &mut usize,
         checked: bool,
     ) -> Result<()> {
-        debug_assert!(strbuf.is_empty());
+        // `parse_str` only clears the buffer before copying an escaped key, so a
+        // key parsed earlier (by the caller or an earlier sibling) can leave its
+        // bytes behind. Nothing reads them past that key's lookup.
+        strbuf.clear();
         match self.skip_space() {
             Some(b'{') => {}
             Some(peek) => return Err(self.peek_invalid_type(peek, &"a JSON object")),
@@ -1841,7 +1920,7 @@ where
                 _ => return perr!(self, ExpectObjectKeyOrEnd),
             }
         } else {
-            match self.get_next_token([b'"', b'}'], 1) {
+            match self.get_next_token(*b"\"}", 1) {
                 Some(b'"') => {}
                 Some(b'}') => return perr!(self, GetInEmptyObject),
                 None => return perr!(self, EofWhileParsing),
@@ -1882,7 +1961,7 @@ where
                 }
             } else {
                 // optimize: direct find the next quote of key. or object ending
-                match self.get_next_token([b'"', b'}'], 1) {
+                match self.get_next_token(*b"\"}", 1) {
                     Some(b'"') => {}
                     Some(b'}') => break,
                     None => return perr!(self, EofWhileParsing),
@@ -1964,7 +2043,7 @@ where
                 }
             } else {
                 // optimize: direct find the next token
-                match self.get_next_token([b']', b','], 1) {
+                match self.get_next_token(*b"],", 1) {
                     Some(b']') => break,
                     Some(b',') => {
                         index += 1;
