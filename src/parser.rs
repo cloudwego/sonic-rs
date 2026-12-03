@@ -1309,6 +1309,10 @@ where
 
     // Keep enclosing containers off the call stack. A raw or ignored value may be deeper than a
     // typed DTO without materializing nested values.
+    //
+    // Not inlined: from rustc 1.85 a downstream crate then links the copy compiled here, with
+    // this crate's private helpers inlined into it, instead of instantiating its own.
+    #[inline(never)]
     fn skip_container_checked(&mut self, opening: u8) -> Result<()> {
         debug_assert!(matches!(opening, b'[' | b'{'));
         let mut containers = Containers::new();
