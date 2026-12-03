@@ -210,6 +210,53 @@ pub(crate) struct Pair<'de> {
 /// [`ErrorCode::RecursionLimitExceeded`] instead of overflowing the stack.
 pub(crate) const MAX_ALLOWED_DEPTH: u8 = u8::MAX;
 
+/// The containers a checked skip is inside, as bits above a sentinel bit, the innermost lowest
+/// (set for an object). Up to 63 fit in `bits` and deeper ones spill whole words to the heap,
+/// so skipping a value nested up to 63 levels deep does not allocate.
+struct Containers {
+    bits: u64,
+    spilled: Vec<u64>,
+}
+
+impl Containers {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            bits: 1,
+            spilled: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn in_object(&self) -> bool {
+        debug_assert!(self.bits != 1);
+        self.bits & 1 == 1
+    }
+
+    #[inline(always)]
+    fn enter(&mut self, object: bool) {
+        if self.bits >> 63 == 1 {
+            self.spilled.push(self.bits);
+            self.bits = 1;
+        }
+        self.bits = (self.bits << 1) | object as u64;
+    }
+
+    /// Leaves the innermost container and returns whether another one encloses it.
+    #[inline(always)]
+    fn leave(&mut self) -> bool {
+        debug_assert!(self.bits != 1);
+        self.bits >>= 1;
+        if self.bits == 1 {
+            match self.spilled.pop() {
+                Some(bits) => self.bits = bits,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
 pub struct Parser<R> {
     pub read: R,
     error_index: usize,   // mark the error position
@@ -1260,46 +1307,39 @@ where
         }
     }
 
-    // Keep ancestor containers on the heap, not the call stack. A raw or ignored
-    // value may be deeper than a typed DTO without materializing nested values.
+    // Keep enclosing containers off the call stack. A raw or ignored value may be deeper than a
+    // typed DTO without materializing nested values.
     fn skip_container_checked(&mut self, opening: u8) -> Result<()> {
-        let mut parents = Vec::new();
-        let mut enclosing = None;
+        debug_assert!(matches!(opening, b'[' | b'{'));
+        let mut containers = Containers::new();
         let mut ch = opening;
         loop {
-            let entered = match ch {
+            let mut after_value = match ch {
                 b'[' | b'{' => {
-                    parents.extend(enclosing.take());
-                    Some(ch)
+                    containers.enter(ch == b'{');
+                    false
                 }
                 b'"' => {
                     self.skip_string()?;
-                    None
+                    true
                 }
                 b'-' | b'0'..=b'9' => {
                     self.skip_number(ch)?;
-                    None
+                    true
                 }
                 b't' => {
                     self.parse_literal("rue")?;
-                    None
+                    true
                 }
                 b'f' => {
                     self.parse_literal("alse")?;
-                    None
+                    true
                 }
                 b'n' => {
                     self.parse_literal("ull")?;
-                    None
+                    true
                 }
                 _ => return perr!(self, InvalidJsonValue),
-            };
-            let (mut after_value, mut container) = match entered {
-                Some(container) => (false, container),
-                None => match enclosing.take() {
-                    Some(container) => (true, container),
-                    None => return Ok(()),
-                },
             };
             loop {
                 match self.skip_space_peek() {
@@ -1307,29 +1347,28 @@ where
                         self.read.eat(1);
                         break;
                     }
-                    Some(b']') if container == b'[' => {}
-                    Some(b'}') if container == b'{' => {}
+                    Some(b']') if !containers.in_object() => {}
+                    Some(b'}') if containers.in_object() => {}
                     Some(_) if !after_value => break,
                     Some(_) => {
                         return perr!(
                             self,
-                            if container == b'[' {
-                                ExpectedArrayCommaOrEnd
-                            } else {
+                            if containers.in_object() {
                                 ExpectedObjectCommaOrEnd
+                            } else {
+                                ExpectedArrayCommaOrEnd
                             }
                         );
                     }
                     None => return perr!(self, EofWhileParsing),
                 }
                 self.read.eat(1);
-                container = match parents.pop() {
-                    Some(container) => container,
-                    None => return Ok(()),
-                };
+                if !containers.leave() {
+                    return Ok(());
+                }
                 after_value = true;
             }
-            if container == b'{' {
+            if containers.in_object() {
                 match self.skip_space() {
                     Some(b'"') => {}
                     Some(_) => return perr!(self, ExpectObjectKeyOrEnd),
@@ -1338,7 +1377,6 @@ where
                 self.skip_string()?;
                 self.parse_object_clo()?;
             }
-            enclosing = Some(container);
             ch = match self.skip_space() {
                 Some(ch) => ch,
                 None => return perr!(self, EofWhileParsing),
