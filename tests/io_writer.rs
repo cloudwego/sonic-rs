@@ -2,7 +2,10 @@
 
 use std::{cell::RefCell, collections::BTreeMap, fmt, io, rc::Rc};
 
-use serde::{ser::SerializeMap, ser::SerializeStruct, Serialize, Serializer};
+use serde::{
+    ser::{SerializeMap, SerializeStruct},
+    Serialize, Serializer,
+};
 use sonic_rs::format::Formatter;
 
 fn write_json<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &T) -> sonic_rs::Result<()> {
