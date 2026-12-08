@@ -45,8 +45,8 @@ pub use crate::serde::de::{MapAccess, SeqAccess};
 #[doc(inline)]
 pub use crate::serde::{
     from_reader, from_slice, from_slice_unchecked, from_str, to_lazyvalue, to_string,
-    to_string_pretty, to_vec, to_vec_pretty, to_writer, to_writer_pretty, Deserializer,
-    JsonNumberTrait, Number, RawNumber, Serializer, StreamDeserializer,
+    to_string_pretty, to_vec, to_vec_pretty, to_writer, to_writer_io, to_writer_pretty,
+    Deserializer, JsonNumberTrait, Number, RawNumber, Serializer, StreamDeserializer,
 };
 #[doc(inline)]
 pub use crate::value::{

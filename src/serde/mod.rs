@@ -13,7 +13,7 @@ pub use self::{
     number::{JsonNumberTrait, Number},
     rawnumber::RawNumber,
     ser::{
-        to_lazyvalue, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer,
+        to_lazyvalue, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer, to_writer_io,
         to_writer_pretty, Serializer,
     },
 };
