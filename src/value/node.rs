@@ -279,10 +279,13 @@ impl Meta {
     }
 
     fn pack_dom_node(kind: u64, idx: u32, len: u32) -> Self {
-        debug_assert!(matches!(
-            kind,
-            Self::ARR_NODE | Self::OBJ_NODE | Self::STR_NODE | Self::RAWNUM_NODE
-        ));
+        assert!(
+            matches!(
+                kind,
+                Self::ARR_NODE | Self::OBJ_NODE | Self::STR_NODE | Self::RAWNUM_NODE
+            ),
+            "invalid kind value for pack_dom_node: {kind}"
+        );
         let idx = idx as u64;
         let len = len as u64;
         let val = kind | (idx << Self::KIND_BITS) | (len << Self::LEN_OFFSET);
