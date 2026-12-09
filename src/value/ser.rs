@@ -511,6 +511,10 @@ impl serde::Serializer for MapKeySerializer {
         self.serialize_str(itoa::Buffer::new().format(value))
     }
 
+    fn serialize_i128(self, value: i128) -> Result<Value> {
+        self.serialize_str(itoa::Buffer::new().format(value))
+    }
+
     fn serialize_u8(self, value: u8) -> Result<Value> {
         self.serialize_u64(value as u64)
     }
@@ -525,6 +529,10 @@ impl serde::Serializer for MapKeySerializer {
 
     // FIXME: optimize the copy overhead
     fn serialize_u64(self, value: u64) -> Result<Value> {
+        self.serialize_str(itoa::Buffer::new().format(value))
+    }
+
+    fn serialize_u128(self, value: u128) -> Result<Value> {
         self.serialize_str(itoa::Buffer::new().format(value))
     }
 
@@ -933,6 +941,30 @@ mod test {
         value["arr"][2] = to_value(&args).unwrap_or_default();
 
         assert_eq!(value["arr"][2]["app_name"].as_str(), Some("test"));
+    }
+
+    #[test]
+    fn test_to_value_128_bit_map_keys() {
+        use std::collections::BTreeMap;
+
+        let map = BTreeMap::from([(-1_i128, 1), (i128::MIN, 2), (i128::MAX, 3)]);
+        let got = to_value(&map).unwrap();
+        let expect = json!({
+            "-1": 1,
+            "-170141183460469231731687303715884105728": 2,
+            "170141183460469231731687303715884105727": 3,
+        });
+        assert_eq!(got, expect);
+        assert_eq!(crate::from_value::<BTreeMap<i128, i32>>(&got).unwrap(), map);
+
+        let map = BTreeMap::from([(0_u128, 1), (u128::MAX, 2)]);
+        let got = to_value(&map).unwrap();
+        let expect = json!({
+            "0": 1,
+            "340282366920938463463374607431768211455": 2,
+        });
+        assert_eq!(got, expect);
+        assert_eq!(crate::from_value::<BTreeMap<u128, i32>>(&got).unwrap(), map);
     }
 
     #[test]
