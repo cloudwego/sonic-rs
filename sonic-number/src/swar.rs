@@ -6,10 +6,12 @@
 //! byte lands in the least-significant byte position on every target.
 
 /// Check if 8 consecutive bytes are all ASCII digits ('0'-'9').
+///
+/// # Panics
+/// Panics if `src` is shorter than 8 bytes.
 #[inline(always)]
 pub fn is_eight_digits(src: &[u8]) -> bool {
-    debug_assert!(src.len() >= 8);
-    let val = u64::from_le(unsafe { core::ptr::read_unaligned(src.as_ptr() as *const u64) });
+    let val = u64::from_le_bytes(src[..8].try_into().unwrap());
     let a = val.wrapping_add(0x4646464646464646); // 0x80 - '9' - 1
     let b = val.wrapping_sub(0x3030303030303030); // - '0'
     (a | b) & 0x8080808080808080 == 0
@@ -23,12 +25,14 @@ pub fn is_eight_digits(src: &[u8]) -> bool {
 ///   -> [pair01*100+pair23, pair45*100+pair67]       (2 four-digit values)
 ///   -> group0*10000 + group1                        (1 eight-digit value)
 ///
-/// # Safety
-/// Caller must ensure all 8 bytes at `src` are valid ASCII digits.
+/// All 8 bytes should be ASCII digits; other bytes give an unspecified result
+/// (or an arithmetic-overflow panic in debug builds).
+///
+/// # Panics
+/// Panics if `src` is shorter than 8 bytes.
 #[inline(always)]
 pub fn parse_eight_digits(src: &[u8]) -> u32 {
-    debug_assert!(src.len() >= 8);
-    let mut val = u64::from_le(unsafe { core::ptr::read_unaligned(src.as_ptr() as *const u64) });
+    let mut val = u64::from_le_bytes(src[..8].try_into().unwrap());
     val -= 0x3030303030303030;
     val = (val.wrapping_mul(10).wrapping_add(val >> 8)) & 0x00FF00FF00FF00FF;
     val = (val.wrapping_mul(100).wrapping_add(val >> 16)) & 0x0000FFFF0000FFFF;
@@ -198,5 +202,22 @@ mod tests {
             assert_eq!(parse_digits_tolerant(b"1234e678"), (1234, 4));
             assert_eq!(parse_digits_tolerant(b"123456 8"), (123456, 6));
         }
+    }
+}
+
+#[cfg(test)]
+mod short_input_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic]
+    fn is_eight_digits_short_input_panics() {
+        is_eight_digits(b"1");
+    }
+
+    #[test]
+    #[should_panic]
+    fn parse_eight_digits_short_input_panics() {
+        parse_eight_digits(b"12");
     }
 }
