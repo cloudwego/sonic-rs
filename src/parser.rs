@@ -318,6 +318,14 @@ where
         }
     }
 
+    /// Parses a number after its first byte has been consumed.
+    /// The unchecked fast path is internal because ordinary readers lack padding.
+    ///
+    /// ```compile_fail,E0624
+    /// use sonic_rs::{parser::Parser, Read};
+    /// let mut parser = Parser::new(Read::from(&b"1"[..]));
+    /// let _ = parser.parse_number_unchecked(b'1');
+    /// ```
     #[inline(always)]
     pub fn parse_number(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
@@ -343,7 +351,7 @@ where
     /// Unchecked number parsing — requires padded buffer (PaddedSliceRead).
     /// Uses the full padded buffer (including padding) so unchecked access is safe.
     #[inline(always)]
-    pub fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
+    fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
         let neg = first == b'-';
         let mut now = reader.index() - (!neg as usize);
