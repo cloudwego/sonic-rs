@@ -1176,9 +1176,12 @@ impl Value {
         }
     }
 
-    #[doc(hidden)]
     #[inline]
-    pub fn pack_str(kind: u64, idx: usize, val: &str) -> Self {
+    pub(crate) fn pack_str(kind: u64, idx: usize, val: &str) -> Self {
+        assert!(
+            matches!(kind, Meta::STR_NODE | Meta::RAWNUM_NODE),
+            "invalid string kind for pack_str: {kind}"
+        );
         let node_idx = idx as u32;
         // we check the json length when parsing, so val.len() should always be less than u32::MAX
         Value {
@@ -1243,9 +1246,12 @@ impl Value {
         }
     }
 
-    #[doc(hidden)]
     #[inline]
-    pub fn copy_str_in(kind: u64, val: &str, idx: usize, shared: &mut Shared) -> Self {
+    pub(crate) fn copy_str_in(kind: u64, val: &str, idx: usize, shared: &mut Shared) -> Self {
+        assert!(
+            matches!(kind, Meta::STR_NODE | Meta::RAWNUM_NODE),
+            "invalid string kind for copy_str_in: {kind}"
+        );
         let str = shared.get_alloc().alloc_str(val);
         let node_idx = idx as u32;
         // we check the json length when parsing, so val.len() should always be less than u32::MAX
@@ -2405,4 +2411,35 @@ mod test {
         let err = crate::from_str::<Value>(json).unwrap_err();
         assert_eq!(err.line(), 4);
     }
+
+    #[test]
+    #[should_panic(expected = "invalid string kind for copy_str_in")]
+    fn test_copy_str_in_rejects_non_string_kind() {
+        let mut shared = Shared::default();
+        let _ = Value::copy_str_in(Meta::ARR_NODE, "", 0, &mut shared);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid string kind for pack_str")]
+    fn test_pack_str_rejects_non_string_kind() {
+        let _ = Value::pack_str(Meta::OBJ_NODE, 0, "");
+    }
+}
+
+#[cfg(doctest)]
+mod dom_str_visibility_doctests {
+    /// ```compile_fail,E0624
+    /// use sonic_rs::value::shared::Shared;
+    /// use sonic_rs::Value;
+    ///
+    /// let mut shared = Shared::default();
+    /// let _ = Value::copy_str_in(2, "", 0, &mut shared);
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// use sonic_rs::Value;
+    ///
+    /// let _ = Value::pack_str(2, 0, "");
+    /// ```
+    struct _DomStrConstructorsAreCratePrivate;
 }
