@@ -280,11 +280,7 @@ impl<'a> Reader<'a> for Read<'a> {
 
     #[inline(always)]
     fn peek(&self) -> Option<u8> {
-        if self.index < self.slice().len() {
-            Some(self.slice()[self.index])
-        } else {
-            None
-        }
+        self.slice().get(self.index).copied()
     }
 
     #[inline(always)]
@@ -295,8 +291,9 @@ impl<'a> Reader<'a> for Read<'a> {
     #[inline(always)]
     fn next_n(&mut self, n: usize) -> Option<&'a [u8]> {
         let new_index = self.index + n;
-        if new_index <= self.slice().len() {
-            let ret = &self.slice()[self.index..new_index];
+        let slice = self.slice();
+        if new_index <= slice.len() {
+            let ret = &slice[self.index..new_index];
             self.index = new_index;
             Some(ret)
         } else {
