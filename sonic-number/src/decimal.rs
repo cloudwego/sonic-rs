@@ -208,27 +208,11 @@ impl Decimal {
     }
 }
 
-#[inline]
-fn compute_decimal_point(
-    untrimmed_digits: usize,
-    frac_len: usize,
-    exp_num: i32,
-    neg_exp: bool,
-) -> i32 {
-    let mut dp = (untrimmed_digits as i64).saturating_sub(frac_len as i64);
-    dp = if neg_exp {
-        dp.saturating_sub(exp_num as i64)
-    } else {
-        dp.saturating_add(exp_num as i64)
-    };
-    dp.clamp(i32::MIN as i64, i32::MAX as i64) as i32
-}
-
 /// Parse a big integer representation of the float as a decimal.
 pub fn parse_decimal(mut s: &[u8]) -> Decimal {
     let mut d = Decimal::default();
     let start = s;
-    let mut frac_len: usize = 0;
+    let mut point = 0i64;
 
     while let Some((&b'0', s_next)) = s.split_first() {
         s = s_next;
@@ -255,9 +239,8 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
             s = &s[8..];
         }
         s = s.parse_digits(|digit| d.try_add_digit(digit));
-        frac_len = first.len() - s.len();
+        point = -((first.len() - s.len()) as i64);
     }
-    let untrimmed_digits = d.num_digits;
     if d.num_digits != 0 {
         // Ignore the trailing zeros if there are any
         let mut n_trailing_zeros = 0;
@@ -268,32 +251,21 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 break;
             }
         }
+        point += d.num_digits as i64;
         d.num_digits -= n_trailing_zeros;
         if d.num_digits > Decimal::MAX_DIGITS {
             d.truncated = true;
             d.num_digits = Decimal::MAX_DIGITS;
         }
     }
-    let mut exp_num = 0_i32;
-    let mut neg_exp = false;
-    if let Some((&ch, s_next)) = s.split_first() {
-        if ch == b'e' || ch == b'E' {
-            s = s_next;
-            if let Some((&ch, s_next)) = s.split_first() {
-                neg_exp = ch == b'-';
-                if ch == b'-' || ch == b'+' {
-                    s = s_next;
-                }
-            }
-
-            s.parse_digits(|digit| {
-                if exp_num < 0x10000 {
-                    exp_num = 10 * exp_num + digit as i32;
-                }
-            });
-        }
+    if matches!(s.first(), Some(b'e' | b'E')) {
+        // The caller has already validated the exponent syntax.
+        let mut index = 1;
+        point = super::parse_exponent(s, &mut index, point).unwrap_or(point);
     }
-    d.decimal_point = compute_decimal_point(untrimmed_digits, frac_len, exp_num, neg_exp);
+    // Only the final point is bounded. The slow path short-circuits outside
+    // [-324, 309] before doing any decimal shifts.
+    d.decimal_point = point.clamp(-325, 310) as i32;
     for i in d.num_digits..Decimal::MAX_DIGITS_WITHOUT_OVERFLOW {
         d.digits[i] = 0;
     }
@@ -381,17 +353,23 @@ fn number_of_digits_decimal_left_shift(d: &Decimal, mut shift: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_decimal_point;
+    use super::parse_decimal;
 
     #[test]
     fn decimal_point_cancels_before_clamping() {
-        // 1.0000000000000001 followed by (2^31 - 16) zeros:
-        // untrimmed_digits = 2^31 + 1, frac_len = 2^31 -> exact decimal point is 1.
-        let frac = 1usize << 31;
-        assert_eq!(compute_decimal_point(frac + 1, frac, 0, false), 1);
-        // Huge fractional length with zero significant digits clamps to i32::MIN (32 & 64-bit safe).
-        assert_eq!(compute_decimal_point(0, frac + 1, 0, false), i32::MIN);
-        // Huge integer length clamps to i32::MAX (32 & 64-bit safe).
-        assert_eq!(compute_decimal_point(frac + 1, 0, 0, false), i32::MAX);
+        let mut s = String::from("0.");
+        s.push_str(&"0".repeat(70_000));
+        s.push_str("1e70001");
+        let d = parse_decimal(s.as_bytes());
+        assert_eq!(d.decimal_point, 1);
+
+        let mut huge_neg = String::from("0.");
+        huge_neg.push_str(&"0".repeat(500));
+        huge_neg.push('1');
+        assert_eq!(parse_decimal(huge_neg.as_bytes()).decimal_point, -325);
+
+        let mut huge_pos = String::from("1");
+        huge_pos.push_str(&"0".repeat(500));
+        assert_eq!(parse_decimal(huge_pos.as_bytes()).decimal_point, 310);
     }
 }
