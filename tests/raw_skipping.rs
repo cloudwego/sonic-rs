@@ -175,3 +175,115 @@ fn typed_depth_boundary_fits_a_two_megabyte_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn checked_skip_validates_unicode_escape_digits() {
+    use serde::de::IgnoredAny;
+    for prefix in [0, 15, 30, 31, 32, 63, 64] {
+        for escape in [
+            r"\uG000",
+            r"\u0G00",
+            r"\u00G0",
+            r"\u000G",
+            r"\u12",
+            r"\u00+1",
+            r"\u0041\u000G",
+            r"\u0041\q",
+        ] {
+            let s = format!(r#""{}{escape}""#, "a".repeat(prefix));
+            for raw in [s.clone(), format!("[{s}]"), format!("{{{s}:1}}")] {
+                let frame = format!(r#"{{"id":"ok","unknown":{raw},"data":null,"tail":73}}"#);
+                assert!(json::from_str::<Envelope<'_, IgnoredAny>>(&frame).is_err());
+                assert!(json::from_str::<IgnoredAny>(&raw).is_err());
+                assert!(json::from_str::<LazyValue<'_>>(&raw).is_err());
+                assert!(json::get_from_str(&frame, ["tail"]).is_err());
+            }
+        }
+    }
+
+    // Raw skipping checks the syntax of each escape, not UTF-16 pairing.
+    for escape in [
+        r"\u0041",
+        r"\uAbCd",
+        r"\uD800",
+        r"\uD83D\uDE04",
+        r"\\u000G",
+        r"\u0041\n",
+        r"\u0041\\u000G",
+    ] {
+        let frame = format!(r#"{{"id":"ok","data":"{escape}","tail":73}}"#);
+        assert_eq!(
+            json::from_str::<Envelope<'_, IgnoredAny>>(&frame)
+                .unwrap()
+                .tail,
+            73
+        );
+        compare(&frame);
+    }
+}
+
+#[test]
+fn skip_string_block_boundaries() {
+    use serde::de::IgnoredAny;
+
+    for n in 0..=193 {
+        for (middle, valid) in [
+            (r#"\n\t\u0041\""#, true),
+            (r"\t\u000G", false),
+            (r"\n\q", false),
+            ("\x1f", false),
+            ("\x00", false),
+            ("\"", false),
+        ] {
+            let s = format!(r#""{}{middle}{}""#, "a".repeat(n), "b".repeat(65));
+            assert_eq!(json::from_str::<IgnoredAny>(&s).is_ok(), valid, "{s:?}");
+        }
+    }
+}
+
+#[test]
+fn skip_string_first_special_lane() {
+    use serde::de::IgnoredAny;
+
+    for width in [16, 32, 64] {
+        for lane in 0..width {
+            let prefix = "a".repeat(lane);
+            let suffix = " ".repeat(width - lane - 1);
+            // Exactly width bytes remain after the opening quote.
+            let closed = format!("\"{prefix}\"{suffix}");
+            assert!(json::from_str::<IgnoredAny>(&closed).is_ok());
+            for special in ['\\', '\x00', '\x1f'] {
+                let invalid = format!("\"{prefix}{special}{suffix}");
+                assert!(json::from_str::<IgnoredAny>(&invalid).is_err());
+                if lane + 1 < width {
+                    let tail = "q".repeat(width - lane - 2);
+                    let invalid = format!("\"{prefix}{special}{tail}\"");
+                    assert!(json::from_str::<IgnoredAny>(&invalid).is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn skip_short_object_keys() {
+    use serde::de::IgnoredAny;
+
+    for n in 0..=17 {
+        for (tail, valid) in [
+            ("", true),
+            (r#"\""#, true),
+            (r"\u0041", true),
+            (r"\u000G", false),
+            (r"\q", false),
+            ("\x1f", false),
+            ("\x00", false),
+        ] {
+            let doc = format!(
+                r#"{{"{}{tail}":0,"padding":"abcdefghijklmnop"}}"#,
+                "a".repeat(n)
+            );
+            assert_eq!(json::from_str::<IgnoredAny>(&doc).is_ok(), valid, "{doc:?}");
+        }
+    }
+}

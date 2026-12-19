@@ -38,6 +38,11 @@ pub enum Error {
     FloatMustBeFinite,
 }
 
+#[inline(always)]
+fn signed_zero(negative: bool) -> ParserNumber {
+    ParserNumber::Float(f64::from_bits((negative as u64) << 63))
+}
+
 // Checked macros (with bounds check — safe for any buffer)
 macro_rules! match_digit {
     ($data:expr, $i:expr, $pattern:pat) => {
@@ -87,35 +92,65 @@ macro_rules! check_digit_u {
 }
 
 #[inline(always)]
-fn parse_exponent(data: &[u8], index: &mut usize) -> Result<i32, Error> {
-    let mut exponent: i32 = 0;
-    let mut negative = false;
-
-    if *index >= data.len() {
-        return Err(Error::InvalidNumber);
-    }
-
-    match data[*index] {
-        b'+' => *index += 1,
-        b'-' => {
-            negative = true;
+fn parse_exponent(data: &[u8], index: &mut usize, base: i64) -> Result<i64, Error> {
+    let negative = match data.get(*index) {
+        Some(b'+') => {
             *index += 1;
+            false
         }
-        _ => {}
-    }
-
+        Some(b'-') => {
+            *index += 1;
+            true
+        }
+        _ => false,
+    };
     check_digit!(data, *index);
-    while exponent < 1000 && is_digit!(data, *index) {
-        exponent = digit!(data, *index) as i32 + exponent * 10;
-        *index += 1;
-    }
+
+    let mut magnitude = 0i64;
     while is_digit!(data, *index) {
+        if magnitude >= 1000 {
+            return Ok(parse_long_exponent(
+                data,
+                index,
+                base,
+                negative,
+                magnitude as u64,
+            ));
+        }
+        magnitude = magnitude * 10 + digit!(data, *index) as i64;
         *index += 1;
     }
-    if negative {
-        exponent = -exponent;
+    Ok(base.saturating_add(if negative { -magnitude } else { magnitude }))
+}
+
+// The decimal point can move by the length of the entire input. Preserve the
+// explicit exponent until it has cancelled that displacement.
+#[cold]
+fn parse_long_exponent(
+    data: &[u8],
+    index: &mut usize,
+    base: i64,
+    negative: bool,
+    mut magnitude: u64,
+) -> i64 {
+    while is_digit!(data, *index) {
+        if magnitude >= 1_000_000_000_000_000_000 {
+            // Another digit gives at least 10^19, beyond any slice length.
+            while is_digit!(data, *index) {
+                *index += 1;
+            }
+            return if negative { i64::MIN } else { i64::MAX };
+        }
+        magnitude = magnitude * 10 + digit!(data, *index);
+        *index += 1;
     }
-    Ok(exponent)
+    // A 19-digit magnitude can exceed i64::MAX yet still cancel the base.
+    let signed = if negative {
+        -(magnitude as i128)
+    } else {
+        magnitude as i128
+    };
+    (base as i128 + signed).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 const POW10_UINT: [u64; 18] = [
@@ -147,7 +182,7 @@ fn parse_number_fraction(
     data: &[u8],
     index: &mut usize,
     significant: &mut u64,
-    exponent: &mut i32,
+    exponent: &mut i64,
     need: isize,
     dot_pos: usize,
 ) -> Result<bool, Error> {
@@ -206,7 +241,7 @@ fn parse_number_fraction(
         }
     }
 
-    *exponent -= *index as i32 - dot_pos as i32;
+    *exponent -= (*index - dot_pos) as i64;
     let mut trunc = false;
     while is_digit!(data, *index) {
         trunc = true;
@@ -215,7 +250,7 @@ fn parse_number_fraction(
 
     if match_digit!(data, *index, b'e' | b'E') {
         *index += 1;
-        *exponent += parse_exponent(data, &mut *index)?;
+        *exponent = parse_exponent(data, index, *exponent)?;
     }
     Ok(trunc)
 }
@@ -223,7 +258,7 @@ fn parse_number_fraction(
 #[inline(always)]
 pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<ParserNumber, Error> {
     let mut significant: u64;
-    let mut exponent: i32 = 0;
+    let mut exponent: i64 = 0;
     let mut trunc = false;
     // Checked slice: validates *index <= data.len() (panics otherwise).
     // This bounds guarantee is relied upon by the unchecked slice at the SWAR branch below.
@@ -235,7 +270,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
         if *index >= data.len() || !matches!(data[*index], b'.' | b'e' | b'E') {
             // view -0 as float number
             if negative {
-                return Ok(ParserNumber::Float(0.0));
+                return Ok(ParserNumber::Float(-0.0));
             }
             return Ok(ParserNumber::Unsigned(0));
         }
@@ -259,7 +294,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                     while is_digit!(data, *index) {
                         *index += 1;
                     }
-                    return Ok(ParserNumber::Float(0.0));
+                    return Ok(signed_zero(negative));
                 }
 
                 // we calculate the first digit here for two reasons:
@@ -267,7 +302,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                 // 2. we only need parse at most 16 digits in parse_number_fraction
                 // and it is friendly for simd
                 if !is_digit!(data, *index) {
-                    return Ok(ParserNumber::Float(0.0));
+                    return Ok(signed_zero(negative));
                 }
 
                 significant = digit!(data, *index);
@@ -284,10 +319,10 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                         dot_pos,
                     )?;
                 } else {
-                    exponent -= *index as i32 - dot_pos as i32;
+                    exponent -= (*index - dot_pos) as i64;
                     if match_digit!(data, *index, b'e' | b'E') {
                         *index += 1;
-                        exponent += parse_exponent(data, &mut *index)?;
+                        exponent = parse_exponent(data, index, exponent)?;
                     }
                 }
             }
@@ -300,7 +335,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                 while is_digit!(data, *index) {
                     *index += 1;
                 }
-                return Ok(ParserNumber::Float(0.0));
+                return Ok(signed_zero(negative));
             }
             _ => unreachable!("unreachable branch in parse_number_unchecked"),
         }
@@ -367,7 +402,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
         if match_digit!(data, *index, b'e' | b'E') {
             // parse exponent
             *index += 1;
-            exponent += parse_exponent(data, index)?;
+            exponent = parse_exponent(data, index, exponent)?;
         } else if match_digit!(data, *index, b'.') {
             *index += 1;
             check_digit!(data, *index);
@@ -383,14 +418,14 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                     *index += 1;
                     need -= 1;
                 }
-                exponent -= *index as i32 - dot_pos as i32;
+                exponent -= (*index - dot_pos) as i64;
                 while is_digit!(data, *index) {
                     trunc = true;
                     *index += 1;
                 }
                 if match_digit!(data, *index, b'e' | b'E') {
                     *index += 1;
-                    exponent += parse_exponent(data, &mut *index)?;
+                    exponent = parse_exponent(data, index, exponent)?;
                 }
             } else {
                 // Long integer part — use SIMD fraction parsing
@@ -445,7 +480,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
 #[inline(always)]
 pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f32, Error> {
     let mut significant: u64 = 0;
-    let mut exponent: i32 = 0;
+    let mut exponent: i64 = 0;
     let mut trunc = false;
     let raw_num = &data[*index..];
 
@@ -498,10 +533,10 @@ pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f
                         dot_pos,
                     )?;
                 } else {
-                    exponent -= *index as i32 - dot_pos as i32;
+                    exponent -= (*index - dot_pos) as i64;
                     if match_digit!(data, *index, b'e' | b'E') {
                         *index += 1;
-                        exponent += parse_exponent(data, &mut *index)?;
+                        exponent = parse_exponent(data, index, exponent)?;
                     }
                 }
             }
@@ -571,7 +606,7 @@ pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f
 
         if match_digit!(data, *index, b'e' | b'E') {
             *index += 1;
-            exponent += parse_exponent(data, index)?;
+            exponent = parse_exponent(data, index, exponent)?;
         } else if match_digit!(data, *index, b'.') {
             *index += 1;
             check_digit!(data, *index);
@@ -584,14 +619,14 @@ pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f
                     *index += 1;
                     need -= 1;
                 }
-                exponent -= *index as i32 - dot_pos as i32;
+                exponent -= (*index - dot_pos) as i64;
                 while is_digit!(data, *index) {
                     trunc = true;
                     *index += 1;
                 }
                 if match_digit!(data, *index, b'e' | b'E') {
                     *index += 1;
-                    exponent += parse_exponent(data, &mut *index)?;
+                    exponent = parse_exponent(data, index, exponent)?;
                 }
             } else {
                 let need = FLOATING_LONGEST_DIGITS_F32 as isize - digits_cnt as isize;
@@ -639,7 +674,7 @@ pub unsafe fn parse_number_unchecked(
     negative: bool,
 ) -> Result<ParserNumber, Error> {
     let mut significant: u64;
-    let mut exponent: i32 = 0;
+    let mut exponent: i64 = 0;
     let mut trunc = false;
     let raw_num = unsafe { data.get_unchecked(*index..) };
 
@@ -649,7 +684,7 @@ pub unsafe fn parse_number_unchecked(
         if !match_digit_u!(data, *index, b'.' | b'e' | b'E') {
             // view -0 as float number
             if negative {
-                return Ok(ParserNumber::Float(0.0));
+                return Ok(ParserNumber::Float(-0.0));
             }
             return Ok(ParserNumber::Unsigned(0));
         }
@@ -673,7 +708,7 @@ pub unsafe fn parse_number_unchecked(
                     while is_digit_u!(data, *index) {
                         *index += 1;
                     }
-                    return Ok(ParserNumber::Float(0.0));
+                    return Ok(signed_zero(negative));
                 }
 
                 // we calculate the first digit here for two reasons:
@@ -681,7 +716,7 @@ pub unsafe fn parse_number_unchecked(
                 // 2. we only need parse at most 16 digits in parse_number_fraction
                 // and it is friendly for simd
                 if !is_digit_u!(data, *index) {
-                    return Ok(ParserNumber::Float(0.0));
+                    return Ok(signed_zero(negative));
                 }
 
                 significant = digit_u!(data, *index);
@@ -698,10 +733,10 @@ pub unsafe fn parse_number_unchecked(
                         dot_pos,
                     )?;
                 } else {
-                    exponent -= *index as i32 - dot_pos as i32;
+                    exponent -= (*index - dot_pos) as i64;
                     if match_digit_u!(data, *index, b'e' | b'E') {
                         *index += 1;
-                        exponent += parse_exponent(data, &mut *index)?;
+                        exponent = parse_exponent(data, index, exponent)?;
                     }
                 }
             }
@@ -714,7 +749,7 @@ pub unsafe fn parse_number_unchecked(
                 while is_digit_u!(data, *index) {
                     *index += 1;
                 }
-                return Ok(ParserNumber::Float(0.0));
+                return Ok(signed_zero(negative));
             }
             _ => unreachable!("unreachable branch in parse_number_unchecked"),
         }
@@ -781,7 +816,7 @@ pub unsafe fn parse_number_unchecked(
         if match_digit_u!(data, *index, b'e' | b'E') {
             // parse exponent
             *index += 1;
-            exponent += parse_exponent(data, index)?;
+            exponent = parse_exponent(data, index, exponent)?;
         } else if match_digit_u!(data, *index, b'.') {
             *index += 1;
             check_digit_u!(data, *index);
@@ -831,14 +866,14 @@ pub unsafe fn parse_number_unchecked(
 #[inline(always)]
 fn parse_float(
     significant: u64,
-    exponent: i32,
+    exponent: i64,
     negative: bool,
     trunc: bool,
     raw_num: &[u8],
 ) -> Result<ParserNumber, Error> {
     // parse double fast
     if significant < (1u64 << F64_SIG_FULL_BITS) && (-22..=(22 + 15)).contains(&exponent) {
-        if let Some(mut float) = parse_float_fast(exponent, significant) {
+        if let Some(mut float) = parse_float_fast(exponent as i32, significant) {
             if negative {
                 float = -float;
             }
@@ -847,7 +882,7 @@ fn parse_float(
     }
 
     if !trunc && exponent > (-308 + 1) && exponent < (308 - 20) {
-        if let Some(raw) = parse_floating_normal_fast(exponent, significant) {
+        if let Some(raw) = parse_floating_normal_fast(exponent as i32, significant) {
             let mut float = f64::from_u64_bits(raw);
             if negative {
                 float = -float;
@@ -860,7 +895,6 @@ fn parse_float(
     // only if `mantissa + 1` produces a different result. We also avoid
     // redundantly using the Eisel-Lemire algorithm if it was unable to
     // correctly round on the first pass.
-    let exponent = exponent as i64;
     let mut fp = lemire::compute_float::<f64>(exponent, significant);
     if trunc && fp.e >= 0 && fp != lemire::compute_float::<f64>(exponent, significant + 1) {
         fp.e = -1;
@@ -887,7 +921,7 @@ fn parse_float(
 #[inline(always)]
 fn parse_float_generic<T: RawFloat>(
     significant: u64,
-    exponent: i32,
+    exponent: i64,
     negative: bool,
     trunc: bool,
     raw_num: &[u8],
@@ -899,7 +933,6 @@ fn parse_float_generic<T: RawFloat>(
         return Ok(float);
     }
 
-    let exponent = exponent as i64;
     let mut fp = lemire::compute_float::<T>(exponent, significant);
     if trunc && fp.e >= 0 && fp != lemire::compute_float::<T>(exponent, significant + 1) {
         fp.e = -1;
@@ -982,24 +1015,23 @@ fn biased_fp_to_float<T: RawFloat>(x: BiasedFp) -> T {
 }
 
 #[inline(always)]
-fn parse_float_fast_generic<T: RawFloat>(mut exp10: i32, mut significant: u64) -> Option<T> {
+fn parse_float_fast_generic<T: RawFloat>(mut exp10: i64, mut significant: u64) -> Option<T> {
     if significant > T::MAX_MANTISSA_FAST_PATH {
         return None;
     }
 
-    let exp10_i64 = exp10 as i64;
-    if exp10_i64 < T::MIN_EXPONENT_FAST_PATH || exp10_i64 > T::MAX_EXPONENT_DISGUISED_FAST_PATH {
+    if exp10 < T::MIN_EXPONENT_FAST_PATH || exp10 > T::MAX_EXPONENT_DISGUISED_FAST_PATH {
         return None;
     }
 
-    if exp10_i64 > T::MAX_EXPONENT_FAST_PATH {
-        let shift = (exp10_i64 - T::MAX_EXPONENT_FAST_PATH) as usize;
+    if exp10 > T::MAX_EXPONENT_FAST_PATH {
+        let shift = (exp10 - T::MAX_EXPONENT_FAST_PATH) as usize;
         let pow10 = *POW10_UINT.get(shift)?;
         significant = significant.checked_mul(pow10)?;
         if significant > T::MAX_MANTISSA_FAST_PATH {
             return None;
         }
-        exp10 = T::MAX_EXPONENT_FAST_PATH as i32;
+        exp10 = T::MAX_EXPONENT_FAST_PATH;
     }
 
     let mut float = T::from_u64(significant);
@@ -1040,6 +1072,57 @@ const POW10_FLOAT: [f64; 23] = [
 #[cfg(test)]
 mod test {
     use crate::{parse_float32, parse_number, ParserNumber};
+
+    #[test]
+    fn exponent_extremes_and_consumption() {
+        for (text, base, want) in [
+            ("0000010000", -10000, 0),
+            ("-10000", 10000, 0),
+            ("9223372036854775808", -i64::MAX, 1),
+            ("-9223372036854775808", i64::MAX, -1),
+            ("+999999999999999999999999", 0, i64::MAX),
+            ("-999999999999999999999999", 0, i64::MIN),
+        ] {
+            let mut i = 0;
+            let input = std::format!("{text},");
+            assert_eq!(
+                super::parse_exponent(input.as_bytes(), &mut i, base).unwrap(),
+                want
+            );
+            assert_eq!(i, text.len());
+        }
+        for text in ["", "+", "-", "x", "+,"] {
+            assert!(super::parse_exponent(text.as_bytes(), &mut 0, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn padded_and_checked_zero_and_cancellation() {
+        for (text, expected) in [
+            (std::string::String::from("0"), -0.0f64),
+            (std::string::String::from("0.0"), -0.0),
+            (std::string::String::from("0e10"), -0.0),
+            (std::string::String::from("0.00e-10"), -0.0),
+            (std::format!("0.{}1e10000", "0".repeat(9999)), -1.0),
+            (std::format!("1{}e-10000", "0".repeat(10000)), -1.0),
+        ] {
+            let mut padded = text.as_bytes().to_vec();
+            padded.extend([b' '; 64]);
+            for unchecked in [false, true] {
+                let mut i = 0;
+                let result = if unchecked {
+                    // SAFETY: the number is followed by 64 readable spaces.
+                    unsafe { super::parse_number_unchecked(&padded, &mut i, true) }
+                } else {
+                    parse_number(text.as_bytes(), &mut i, true)
+                };
+                assert!(
+                    matches!(result, Ok(ParserNumber::Float(x)) if x.to_bits() == expected.to_bits())
+                );
+                assert_eq!(i, text.len());
+            }
+        }
+    }
 
     fn test_parse_ok(input: &str, expect: f64) {
         assert_eq!(input.parse::<f64>().unwrap(), expect);

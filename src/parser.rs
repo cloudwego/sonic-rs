@@ -1161,57 +1161,109 @@ where
         perr!(self, EofWhileParsing)
     }
 
+    #[inline(always)]
     fn skip_escaped_chars(&mut self) -> Result<()> {
-        match self.read.peek() {
-            Some(b'u') => {
-                if self.read.remain() < 6 {
-                    return perr!(self, EofWhileParsing);
-                } else {
+        loop {
+            match self.read.peek() {
+                Some(b'u') => {
+                    if self.read.remain() < 6 {
+                        return perr!(self, EofWhileParsing);
+                    }
+                    let Some([_, a, b, c, d, next]) = self.read.peek_n(6) else {
+                        return perr!(self, EofWhileParsing);
+                    };
+                    // Check syntax only. Raw skipping does not require paired surrogates.
+                    // SAFETY: the lookup receives exactly four initialized bytes.
+                    if unsafe { hex_to_u32_nocheck(&[*a, *b, *c, *d]) } > u16::MAX as u32 {
+                        return perr!(self, InvalidUnicodeCodePoint);
+                    }
+                    // Avoid rescanning adjacent escapes with the SIMD string loop.
+                    if *next == b'\\' {
+                        self.read.eat(6);
+                        continue;
+                    }
                     self.read.eat(5);
                 }
-            }
-            Some(c) => {
-                if self.read.next().is_none() {
-                    return perr!(self, EofWhileParsing);
+                Some(c) => {
+                    self.read.eat(1);
+                    if ESCAPED_TAB[c as usize] == 0 {
+                        return perr!(self, InvalidEscape);
+                    }
+                    if self.read.peek() == Some(b'\\') {
+                        self.read.eat(1);
+                        continue;
+                    }
                 }
-                if ESCAPED_TAB[c as usize] == 0 {
-                    return perr!(self, InvalidEscape);
-                }
+                None => return perr!(self, EofWhileParsing),
             }
-            None => return perr!(self, EofWhileParsing),
+            return Ok(());
         }
-        Ok(())
+    }
+
+    #[inline(always)]
+    fn skip_object_key(&mut self) -> Result<()> {
+        use sonic_simd::{u8x16, BitMask};
+
+        // Most object keys end in the first vector.
+        if let Some(chunk) = self.read.peek_n(u8x16::LANES) {
+            // SAFETY: peek_n provided a complete vector.
+            let v = unsafe { u8x16::from_slice_unaligned_unchecked(chunk) };
+            let mask = (v.eq(&u8x16::splat(b'\\'))
+                | v.eq(&u8x16::splat(b'"'))
+                | v.le(&u8x16::splat(0x1f)))
+            .bitmask();
+            if !mask.all_zero() {
+                let pos = mask.first_offset();
+                if chunk[pos] == b'"' {
+                    self.read.eat(pos + 1);
+                    return Ok(());
+                }
+            }
+        }
+
+        self.skip_string().map(|_| ())
     }
 
     // skip_string skips a JSON string with validation.
     #[inline(always)]
     fn skip_string(&mut self) -> Result<ParseStatus> {
-        const LANS: usize = u8x32::LANES;
-
         let mut status = ParseStatus::None;
-        while let Some(chunk) = self.read.peek_n(LANS) {
-            let v = unsafe { u8x32::from_slice_unaligned_unchecked(chunk) };
-            let v_bs = v.eq(&u8x32::splat(b'\\'));
-            let v_quote = v.eq(&u8x32::splat(b'"'));
-            let v_cc = v.le(&u8x32::splat(0x1f));
-            let mask = (v_bs | v_quote | v_cc).bitmask();
-
-            // check the mask
-            if mask != 0 {
-                let cnt = mask.trailing_zeros() as usize;
-                self.read.eat(cnt + 1);
-
-                match chunk[cnt] {
-                    b'\\' => {
-                        self.skip_escaped_chars()?;
-                        status = ParseStatus::HasEscaped;
-                    }
-                    b'\"' => return Ok(status),
-                    0..=0x1f => return perr!(self, ControlCharacterWhileParsingString),
-                    _ => unreachable!(),
-                }
+        // Use the same lane mask to skip plain blocks and locate the first special byte.
+        loop {
+            let (chunk, mask) = if let Some(chunk) = self.read.peek_n(u8x64::LANES) {
+                // SAFETY: peek_n provided a complete vector.
+                let v = unsafe { u8x64::from_slice_unaligned_unchecked(chunk) };
+                let mask = (v.eq(&u8x64::splat(b'\\'))
+                    | v.eq(&u8x64::splat(b'"'))
+                    | v.le(&u8x64::splat(0x1f)))
+                .bitmask();
+                (chunk, mask)
+            } else if let Some(chunk) = self.read.peek_n(u8x32::LANES) {
+                // SAFETY: peek_n provided one complete vector.
+                let v = unsafe { u8x32::from_slice_unaligned_unchecked(chunk) };
+                let mask = (v.eq(&u8x32::splat(b'\\'))
+                    | v.eq(&u8x32::splat(b'"'))
+                    | v.le(&u8x32::splat(0x1f)))
+                .bitmask();
+                (chunk, mask as u64)
             } else {
-                self.read.eat(LANS)
+                break;
+            };
+            if mask == 0 {
+                self.read.eat(chunk.len());
+                continue;
+            }
+            let cnt = mask.trailing_zeros() as usize;
+            self.read.eat(cnt + 1);
+
+            match chunk[cnt] {
+                b'\\' => {
+                    self.skip_escaped_chars()?;
+                    status = ParseStatus::HasEscaped;
+                }
+                b'\"' => return Ok(status),
+                0..=0x1f => return perr!(self, ControlCharacterWhileParsingString),
+                _ => unreachable!(),
             }
         }
 
@@ -1335,7 +1387,7 @@ where
                     Some(_) => return perr!(self, ExpectObjectKeyOrEnd),
                     None => return perr!(self, EofWhileParsing),
                 }
-                self.skip_string()?;
+                self.skip_object_key()?;
                 self.parse_object_clo()?;
             }
             enclosing = Some(container);
