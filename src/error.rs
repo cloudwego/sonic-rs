@@ -581,10 +581,12 @@ mod test {
         );
 
         let err = from_slice::<Foo>(b"{\"b\":\"\x80\"}").unwrap_err();
-        assert_eq!(
-            format!("{err}"),
+        let expected = if cfg!(feature = "utf8_lossy") {
+            "missing field `a` at line 1 column 9\n\n\t{\"b\":\"�\"}\n\t........^\n"
+        } else {
             "Invalid UTF-8 characters in json at line 1 column 7\n\n\t{\"b\":\"�\"}\n\t......^..\n"
-        );
+        };
+        assert_eq!(format!("{err}"), expected);
     }
 
     #[test]

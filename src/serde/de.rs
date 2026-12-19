@@ -372,6 +372,8 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         let (raw, status) = self.parser.skip_one(true)?;
+        // Borrowed raw JSON must be valid UTF-8 even in lossy mode.
+        self.parser.check_invalid_utf8(false)?;
         if status == ParseStatus::HasEscaped {
             visitor.visit_str(as_str(raw))
         } else {
@@ -690,11 +692,18 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
             return Err(self.parser.error(ErrorCode::EofWhileParsing));
         };
 
+        let start = self.parser.read.index();
         let value = match peek {
-            b'"' => match tri!(self.parser.parse_string_raw(&mut self.scratch)) {
-                ParsedSlice::Borrowed { slice: b, buf: _ } => visitor.visit_borrowed_bytes(b),
-                ParsedSlice::Copied(b) => visitor.visit_bytes(b),
-            },
+            b'"' => {
+                let bytes = tri!(self.parser.parse_string_raw(&mut self.scratch));
+                // Only this string's contents may contain non-UTF-8 bytes.
+                let in_field = self.parser.read.next_invalid_utf8() >= start;
+                self.parser.check_invalid_utf8(in_field)?;
+                match bytes {
+                    ParsedSlice::Borrowed { slice: b, buf: _ } => visitor.visit_borrowed_bytes(b),
+                    ParsedSlice::Copied(b) => visitor.visit_bytes(b),
+                }
+            }
             b'[' => {
                 self.parser.read.backward(1);
                 self.deserialize_seq(visitor)
@@ -702,8 +711,6 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
             _ => Err(self.peek_invalid_type(peek, &visitor)),
         };
 
-        // check invalid utf8 with allow space here
-        let _ = self.parser.check_invalid_utf8(true)?;
         self.fix_position(value)
     }
 
@@ -917,6 +924,8 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
     {
         // Skip the ignored value with full validation.
         tri!(self.parser.skip_one(true));
+        // Validate the consumed prefix before a stream yields the value.
+        self.parser.check_invalid_utf8(self.parser.cfg.utf8_lossy)?;
         visitor.visit_unit()
     }
 }
