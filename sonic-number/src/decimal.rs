@@ -212,6 +212,7 @@ impl Decimal {
 pub fn parse_decimal(mut s: &[u8]) -> Decimal {
     let mut d = Decimal::default();
     let start = s;
+    let mut point = 0i64;
 
     while let Some((&b'0', s_next)) = s.split_first() {
         s = s_next;
@@ -238,7 +239,7 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
             s = &s[8..];
         }
         s = s.parse_digits(|digit| d.try_add_digit(digit));
-        d.decimal_point = s.len() as i32 - first.len() as i32;
+        point = -((first.len() - s.len()) as i64);
     }
     if d.num_digits != 0 {
         // Ignore the trailing zeros if there are any
@@ -250,35 +251,21 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 break;
             }
         }
-        d.decimal_point += n_trailing_zeros as i32;
+        point += d.num_digits as i64;
         d.num_digits -= n_trailing_zeros;
-        d.decimal_point += d.num_digits as i32;
         if d.num_digits > Decimal::MAX_DIGITS {
             d.truncated = true;
             d.num_digits = Decimal::MAX_DIGITS;
         }
     }
-    if let Some((&ch, s_next)) = s.split_first() {
-        if ch == b'e' || ch == b'E' {
-            s = s_next;
-            let mut neg_exp = false;
-            if let Some((&ch, s_next)) = s.split_first() {
-                neg_exp = ch == b'-';
-                if ch == b'-' || ch == b'+' {
-                    s = s_next;
-                }
-            }
-            let mut exp_num = 0_i32;
-
-            s.parse_digits(|digit| {
-                if exp_num < 0x10000 {
-                    exp_num = 10 * exp_num + digit as i32;
-                }
-            });
-
-            d.decimal_point += if neg_exp { -exp_num } else { exp_num };
-        }
+    if matches!(s.first(), Some(b'e' | b'E')) {
+        // The caller has already validated the exponent syntax.
+        let mut index = 1;
+        point = super::parse_exponent(s, &mut index, point).unwrap_or(point);
     }
+    // Only the final point is bounded. The slow path short-circuits outside
+    // [-324, 309] before doing any decimal shifts.
+    d.decimal_point = point.clamp(-325, 310) as i32;
     for i in d.num_digits..Decimal::MAX_DIGITS_WITHOUT_OVERFLOW {
         d.digits[i] = 0;
     }
