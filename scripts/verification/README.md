@@ -82,3 +82,7 @@ tails use 32 bytes or scalar code. Applying a 16-byte probe to every
 string regressed several lengths, so only checked object keys use it.
 Forcing the whole string scanner out of line improved some isolated
 measurements but regressed several complete documents. Always compare both.
+
+## Symbolic rediscovery
+
+[Replay four known failures](rediscovery/README.md) against upstream c143c0e, two temporary controls and committed HEAD.
