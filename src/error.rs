@@ -558,8 +558,7 @@ mod test {
         let err = from_str::<Foo>("{\"a\": [000]}").unwrap_err();
         assert_eq!(
             format!("{err}"),
-            "Expected this character to be either a ',' or a ']' while parsing at line 1 column \
-             9\n\n\t{\"a\": [000]}\n\t........^...\n"
+            "Invalid number at line 1 column 8\n\n\t{\"a\": [000]}\n\t.......^....\n"
         );
 
         let err = from_str::<Foo>("{\"a\": [-]}").unwrap_err();

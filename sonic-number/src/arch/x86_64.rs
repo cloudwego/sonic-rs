@@ -76,6 +76,7 @@ pub unsafe fn simd_str2int(c: &[u8], need: usize) -> (u64, usize) {
     }
 
     let sum = match count {
+        0 => 0,
         1 => _mm_extract_epi8(data, 0) as u64,
         2 => (_mm_extract_epi8(data, 0) * 10 + _mm_extract_epi8(data, 1)) as u64,
         3 => {

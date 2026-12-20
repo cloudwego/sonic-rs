@@ -238,7 +238,8 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
             s = &s[8..];
         }
         s = s.parse_digits(|digit| d.try_add_digit(digit));
-        d.decimal_point = s.len() as i32 - first.len() as i32;
+        let frac_len = first.len() - s.len();
+        d.decimal_point = -(frac_len.min(i32::MAX as usize) as i32);
     }
     if d.num_digits != 0 {
         // Ignore the trailing zeros if there are any
@@ -250,9 +251,9 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 break;
             }
         }
-        d.decimal_point += n_trailing_zeros as i32;
+        d.decimal_point = d.decimal_point.saturating_add(n_trailing_zeros as i32);
         d.num_digits -= n_trailing_zeros;
-        d.decimal_point += d.num_digits as i32;
+        d.decimal_point = d.decimal_point.saturating_add(d.num_digits as i32);
         if d.num_digits > Decimal::MAX_DIGITS {
             d.truncated = true;
             d.num_digits = Decimal::MAX_DIGITS;
@@ -276,7 +277,11 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 }
             });
 
-            d.decimal_point += if neg_exp { -exp_num } else { exp_num };
+            d.decimal_point = if neg_exp {
+                d.decimal_point.saturating_sub(exp_num)
+            } else {
+                d.decimal_point.saturating_add(exp_num)
+            };
         }
     }
     for i in d.num_digits..Decimal::MAX_DIGITS_WITHOUT_OVERFLOW {

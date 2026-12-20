@@ -161,7 +161,7 @@ pub unsafe fn to_bitmask64(v0: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t, v3: u
     let quad = vpaddq_u8(pair0, pair1);
     let octa = vpaddq_u8(quad, quad);
 
-    vgetq_lane_u64(vreinterpretq_u64_u8(octa), 0)
+    vgetq_lane_u64(vreinterpretq_u64_u8(octa), 0).to_le()
 }
 
 #[inline(always)]
@@ -175,5 +175,5 @@ pub(crate) unsafe fn to_bitmask32(v0: uint8x16_t, v1: uint8x16_t) -> u32 {
     let quad = vpaddq_u8(pair, pair);
     let octa = vpaddq_u8(quad, quad);
 
-    vgetq_lane_u32(vreinterpretq_u32_u8(octa), 0)
+    vgetq_lane_u32(vreinterpretq_u32_u8(octa), 0).to_le()
 }

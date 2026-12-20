@@ -9,7 +9,9 @@ macro_rules! impl_bits {
 
                 #[inline]
                 fn before(&self, rhs: &Self) -> bool {
-                    (self.as_little_endian()  & rhs.as_little_endian().wrapping_sub(1)) != 0
+                    let b = rhs.as_little_endian();
+                    let low_b = b & b.wrapping_neg();
+                    (self.as_little_endian() & low_b.wrapping_sub(1)) != 0
                 }
 
                 #[inline]
@@ -32,7 +34,11 @@ macro_rules! impl_bits {
                 #[inline]
                 fn clear_high_bits(&self, n: usize) -> Self {
                     debug_assert!(n <= Self::LEN);
-                    *self & ((u64::MAX as $ty) >> n)
+                    if n >= Self::LEN {
+                        0
+                    } else {
+                        *self & ((u64::MAX as $ty) >> n)
+                    }
                 }
             }
         )*
@@ -69,7 +75,9 @@ impl BitMask for NeonBits {
 
     #[inline]
     fn before(&self, rhs: &Self) -> bool {
-        (self.as_little_endian().0 & rhs.as_little_endian().0.wrapping_sub(1)) != 0
+        let b = rhs.as_little_endian().0 & 0x1111_1111_1111_1111;
+        let low_b = b & b.wrapping_neg();
+        (self.as_little_endian().0 & low_b.wrapping_sub(1)) != 0
     }
 
     #[inline]
@@ -80,7 +88,12 @@ impl BitMask for NeonBits {
         }
         #[cfg(target_endian = "big")]
         {
-            Self::new(self.0.swap_bytes())
+            // On aarch64_be, vshrn_n_u16 places lane 2k in high nibble and lane 2k+1 in low nibble
+            // of byte k; swap both bytes and nibbles within each byte so lane i sits at nibble i.
+            let swapped = self.0.swap_bytes();
+            let lo = swapped & 0x0F0F_0F0F_0F0F_0F0F;
+            let hi = (swapped >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+            Self::new((lo << 4) | hi)
         }
     }
 
@@ -92,6 +105,20 @@ impl BitMask for NeonBits {
     #[inline]
     fn clear_high_bits(&self, n: usize) -> Self {
         debug_assert!(n <= Self::LEN);
-        Self(self.0 & u64::MAX >> (n * 4))
+        if n >= Self::LEN {
+            Self(0)
+        } else {
+            #[cfg(target_endian = "little")]
+            {
+                Self(self.0 & (u64::MAX >> (n * 4)))
+            }
+            #[cfg(target_endian = "big")]
+            {
+                let le = self.as_little_endian().0 & (u64::MAX >> (n * 4));
+                let lo = le & 0x0F0F_0F0F_0F0F_0F0F;
+                let hi = (le >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+                Self(((lo << 4) | hi).swap_bytes())
+            }
+        }
     }
 }
