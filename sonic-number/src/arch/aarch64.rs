@@ -130,7 +130,7 @@ pub unsafe fn simd_str2int(c: &[u8], need: usize) -> (u64, usize) {
             let p = simd_add_8!(digits);
             vgetq_lane_u64::<0>(p) * 100000000 + vgetq_lane_u64::<1>(p)
         }
-        _ => core::hint::unreachable_unchecked(),
+        _ => unreachable!("simd_str2int requires count <= 16"),
     };
 
     (sum, count)

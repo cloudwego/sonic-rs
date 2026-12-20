@@ -23,7 +23,7 @@ cfg_if::cfg_if! {
 
 // pick v256 simd
 cfg_if::cfg_if! {
-    if #[cfg(target_feature = "avx2")] {
+    if #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))] {
         mod avx2;
         use self::avx2::*;
     } else {
@@ -35,7 +35,7 @@ cfg_if::cfg_if! {
 pub use self::traits::{BitMask, Mask, Simd};
 // pick v512 simd
 cfg_if::cfg_if! {
-    if #[cfg(all(target_feature = "avx512f", feature = "avx512"))] {
+    if #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", feature = "avx512"))] {
         mod avx512;
         use self::avx512::*;
     } else {
@@ -100,5 +100,56 @@ mod tests {
         let bs = v.eq(&u8x32::splat(b'\\')).bitmask();
         assert!(quote.before(&bs));
         assert!(!bs.before(&quote));
+    }
+
+    #[test]
+    fn before_handles_overlapping_and_equal_masks() {
+        // Non-disjoint scalar bitmasks: a has first bit at 2, b has first bit at 0
+        assert!(!0b100u16.before(&0b101u16));
+        assert!(0b101u16.before(&0b100u16));
+        assert!(!0b100u32.before(&0b101u32));
+        assert!(!0b100u64.before(&0b101u64));
+        // Irreflexivity on identical masks across every vector width (including NeonBits)
+        let mut buf = [0u8; 64];
+        buf[1] = b'"';
+        buf[4] = b'"';
+        let v16 = unsafe { u8x16::from_slice_unaligned_unchecked(&buf[..16]) };
+        let m16 = v16.eq(&u8x16::splat(b'"')).bitmask();
+        assert!(!m16.before(&m16));
+
+        let v32 = unsafe { u8x32::from_slice_unaligned_unchecked(&buf[..32]) };
+        let m32 = v32.eq(&u8x32::splat(b'"')).bitmask();
+        assert!(!m32.before(&m32));
+
+        let v64 = unsafe { u8x64::from_slice_unaligned_unchecked(&buf) };
+        let m64 = v64.eq(&u8x64::splat(b'"')).bitmask();
+        assert!(!m64.before(&m64));
+    }
+
+    #[test]
+    fn clear_high_bits_full_len_zeroes_mask() {
+        assert_eq!(0xFFFFu16.clear_high_bits(16), 0);
+        assert_eq!(u32::MAX.clear_high_bits(32), 0);
+        assert_eq!(u64::MAX.clear_high_bits(64), 0);
+        let buf = [b'"'; 64];
+        let v16 = unsafe { u8x16::from_slice_unaligned_unchecked(&buf[..16]) };
+        let m16 = v16.eq(&u8x16::splat(b'"')).bitmask();
+        assert!(m16.clear_high_bits(16).all_zero());
+    }
+
+    #[test]
+    fn unsigned_simd_gt_matches_scalar() {
+        let a: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(17));
+        let b: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
+        let va16 = unsafe { u8x16::from_slice_unaligned_unchecked(&a[..16]) };
+        let vb16 = unsafe { u8x16::from_slice_unaligned_unchecked(&b[..16]) };
+        let got16 = va16.gt(&vb16).bitmask();
+        let va32 = unsafe { u8x32::from_slice_unaligned_unchecked(&a) };
+        let vb32 = unsafe { u8x32::from_slice_unaligned_unchecked(&b) };
+        let got32 = va32.gt(&vb32).bitmask();
+        let exp16 = (0..16).position(|i| a[i] > b[i]).unwrap_or(16);
+        let exp32 = (0..32).position(|i| a[i] > b[i]).unwrap_or(32);
+        assert_eq!(got16.first_offset(), exp16);
+        assert_eq!(got32.first_offset(), exp32);
     }
 }
