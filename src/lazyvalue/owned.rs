@@ -231,9 +231,7 @@ impl LazyRaw {
     }
 
     fn as_raw_number(&self) -> Option<RawNumber> {
-        let trimmed = self
-            .raw
-            .trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let trimmed = self.raw.trim_end_matches([' ', '\t', '\r', '\n']);
         if trimmed
             .as_bytes()
             .first()

@@ -170,18 +170,18 @@ fn macros_temporary_keys_and_collect_str_and_option_map_key() {
 #[test]
 fn get_get_many_and_get_by_schema_correctness() {
     // Reject leading garbage before first key
-    assert!(get(r#"{ GARBAGE 123 "a": 42 }"#, &["a"]).is_err());
+    assert!(get(r#"{ GARBAGE 123 "a": 42 }"#, ["a"]).is_err());
 
     // Mixed key & index in PointerTree does not panic
     let mut tree = PointerTree::new();
-    tree.add_path(&["a"]);
-    tree.add_path(&[0]);
+    tree.add_path(["a"]);
+    tree.add_path([0]);
     assert!(get_many("123", &tree).is_err());
 
     // Duplicate keys + parent/child path in get_many preserves complete parent JSON
     let mut tree2 = PointerTree::new();
-    tree2.add_path(&["a"]);
-    tree2.add_path(&["a", "b"]);
+    tree2.add_path(["a"]);
+    tree2.add_path(["a", "b"]);
     let got = get_many(r#"{"a":{"b":1,"b":2,"c":3}}"#, &tree2).unwrap();
     assert_eq!(
         got[0].as_ref().unwrap().as_raw_str(),
