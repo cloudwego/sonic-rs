@@ -258,7 +258,7 @@ pub enum ErrorCode {
     #[error("JSON has non-whitespace trailing characters after the value")]
     TrailingCharacters,
 
-    #[error("Encountered nesting of JSON maps and arrays more than 128 layers deep")]
+    #[error("Encountered nesting of JSON maps and arrays more than 255 layers deep")]
     RecursionLimitExceeded,
 
     #[error("Get value from an empty object")]
@@ -304,23 +304,21 @@ impl From<NumberError> for ErrorCode {
 impl Error {
     #[cold]
     pub(crate) fn syntax(code: ErrorCode, json: &[u8], index: usize) -> Self {
+        let index = index.min(json.len());
         let position = Position::from_index(index, json);
         // generate descript about 16 characters
         let mut start = index.saturating_sub(8);
-        let mut end = if index + 8 > json.len() {
-            json.len()
-        } else {
-            index + 8
-        };
+        let mut end = index.saturating_add(8).min(json.len());
 
-        // find the nearest valid utf-8 character
+        // find the nearest valid utf-8 character boundary at `start`
         while start > 0 && index - start <= 16 && (json[start] & 0b1100_0000) == 0b1000_0000 {
             start -= 1;
         }
 
-        // find the nearest valid utf-8 character
-        while end < json.len() && end - index <= 16 && (json[end - 1] & 0b1100_0000) == 0b1000_0000
-        {
+        // find the nearest valid utf-8 character boundary at `end`
+        // `end` is a char boundary iff `end == json.len()` or `json[end]` is NOT a continuation
+        // byte
+        while end < json.len() && end - index <= 16 && (json[end] & 0b1100_0000) == 0b1000_0000 {
             end += 1;
         }
 
@@ -482,8 +480,8 @@ fn parse_line_col(msg: &mut String) -> Option<(usize, usize)> {
 
     // Parse numbers.
     let line = match usize::from_str(&msg[start_of_line..end_of_line]) {
-        Ok(line) => line,
-        Err(_) => return None,
+        Ok(line) if line > 0 => line,
+        _ => return None,
     };
     let column = match usize::from_str(&msg[start_of_column..end_of_column]) {
         Ok(column) => column,

@@ -118,8 +118,14 @@ impl serde::Serializer for Serializer {
         } else if let Ok(value) = i64::try_from(value) {
             Ok(Value::new_i64(value))
         } else {
-            // FIXME: print i128 in error message
-            Err(Error::ser_error(ErrorCode::NumberOutOfRange))
+            #[cfg(feature = "arbitrary_precision")]
+            {
+                Ok(Value::new_rawnum(&value.to_string()))
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                Err(Error::ser_error(ErrorCode::NumberOutOfRange))
+            }
         }
     }
 
@@ -138,7 +144,14 @@ impl serde::Serializer for Serializer {
         if let Ok(value) = u64::try_from(value) {
             Ok(Value::new_u64(value))
         } else {
-            Err(Error::ser_error(ErrorCode::NumberOutOfRange))
+            #[cfg(feature = "arbitrary_precision")]
+            {
+                Ok(Value::new_rawnum(&value.to_string()))
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                Err(Error::ser_error(ErrorCode::NumberOutOfRange))
+            }
         }
     }
 
@@ -281,6 +294,9 @@ impl serde::Serializer for Serializer {
             crate::serde::rawnumber::TOKEN => Ok(SerializeMap {
                 map: MapInner::RawNumber { out_value: None },
             }),
+            crate::lazyvalue::TOKEN => Ok(SerializeMap {
+                map: MapInner::LazyValue { out_value: None },
+            }),
             _ => self.serialize_map(Some(len)),
         }
     }
@@ -304,7 +320,14 @@ impl serde::Serializer for Serializer {
     where
         T: ?Sized + Display,
     {
-        self.serialize_str(&value.to_string())
+        use std::fmt::Write;
+        let mut s = String::new();
+        write!(&mut s, "{value}").map_err(|_| {
+            Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                "a Display implementation returned an error unexpectedly",
+            )))
+        })?;
+        self.serialize_str(&s)
     }
 }
 
@@ -330,6 +353,9 @@ enum MapInner {
         next_key: Option<Value>, // object key is value
     },
     RawNumber {
+        out_value: Option<Value>,
+    },
+    LazyValue {
         out_value: Option<Value>,
     },
 }
@@ -421,7 +447,7 @@ impl serde::ser::SerializeMap for SerializeMap {
                 *next_key = Some(tri!(key.serialize(MapKeySerializer)));
                 Ok(())
             }
-            MapInner::RawNumber { .. } => unreachable!(),
+            MapInner::RawNumber { .. } | MapInner::LazyValue { .. } => unreachable!(),
         }
     }
 
@@ -438,14 +464,14 @@ impl serde::ser::SerializeMap for SerializeMap {
                 object.insert(key.as_str().unwrap(), tri!(to_value(value)));
                 Ok(())
             }
-            MapInner::RawNumber { .. } => unreachable!(),
+            MapInner::RawNumber { .. } | MapInner::LazyValue { .. } => unreachable!(),
         }
     }
 
     fn end(self) -> Result<Value> {
         match self.map {
             MapInner::Object { object, .. } => Ok(object),
-            MapInner::RawNumber { .. } => unreachable!(),
+            MapInner::RawNumber { .. } | MapInner::LazyValue { .. } => unreachable!(),
         }
     }
 }
@@ -529,16 +555,28 @@ impl serde::Serializer for MapKeySerializer {
     }
 
     fn serialize_f32(self, value: f32) -> Result<Value> {
+        use crate::format::{CompactFormatter, Formatter};
         if value.is_finite() {
-            self.serialize_str(zmij::Buffer::new().format_finite(value))
+            let mut buf = Vec::with_capacity(32);
+            CompactFormatter
+                .write_f32(&mut buf, value)
+                .map_err(Error::io)?;
+            // SAFETY: CompactFormatter float output is strictly ASCII
+            self.serialize_str(unsafe { std::str::from_utf8_unchecked(&buf) })
         } else {
             Err(float_key_must_be_finite())
         }
     }
 
     fn serialize_f64(self, value: f64) -> Result<Value> {
+        use crate::format::{CompactFormatter, Formatter};
         if value.is_finite() {
-            self.serialize_str(zmij::Buffer::new().format_finite(value))
+            let mut buf = Vec::with_capacity(32);
+            CompactFormatter
+                .write_f64(&mut buf, value)
+                .map_err(Error::io)?;
+            // SAFETY: CompactFormatter float output is strictly ASCII
+            self.serialize_str(unsafe { std::str::from_utf8_unchecked(&buf) })
         } else {
             Err(float_key_must_be_finite())
         }
@@ -583,11 +621,11 @@ impl serde::Serializer for MapKeySerializer {
         Err(key_must_be_str_or_num(Unexpected::Other("none")))
     }
 
-    fn serialize_some<T>(self, _value: &T) -> Result<Value>
+    fn serialize_some<T>(self, value: &T) -> Result<Value>
     where
         T: ?Sized + Serialize,
     {
-        Err(key_must_be_str_or_num(Unexpected::Option))
+        value.serialize(self)
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
@@ -638,7 +676,14 @@ impl serde::Serializer for MapKeySerializer {
     where
         T: ?Sized + Display,
     {
-        self.serialize_str(&value.to_string())
+        use std::fmt::Write;
+        let mut s = String::new();
+        write!(&mut s, "{value}").map_err(|_| {
+            Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                "a Display implementation returned an error unexpectedly",
+            )))
+        })?;
+        self.serialize_str(&s)
     }
 }
 
@@ -657,51 +702,51 @@ impl serde::ser::Serializer for RawNumberEmitter {
     type SerializeStructVariant = Impossible<Value, Error>;
 
     fn serialize_bool(self, _v: bool) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_i8(self, _v: i8) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_i16(self, _v: i16) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_i32(self, _v: i32) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_i64(self, _v: i64) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_u8(self, _v: u8) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_u16(self, _v: u16) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_u32(self, _v: u32) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_u64(self, _v: u64) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_f32(self, _v: f32) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_f64(self, _v: f64) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_char(self, _v: char) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_str(self, value: &str) -> Result<Value> {
@@ -709,26 +754,26 @@ impl serde::ser::Serializer for RawNumberEmitter {
     }
 
     fn serialize_bytes(self, _value: &[u8]) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_none(self) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_some<T>(self, _value: &T) -> Result<Value>
     where
         T: ?Sized + Serialize,
     {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_unit(self) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_unit_variant(
@@ -737,14 +782,14 @@ impl serde::ser::Serializer for RawNumberEmitter {
         _variant_index: u32,
         _variant: &'static str,
     ) -> Result<Value> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_newtype_struct<T>(self, _name: &'static str, _value: &T) -> Result<Value>
     where
         T: ?Sized + Serialize,
     {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_newtype_variant<T>(
@@ -757,15 +802,15 @@ impl serde::ser::Serializer for RawNumberEmitter {
     where
         T: ?Sized + Serialize,
     {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_tuple_struct(
@@ -773,7 +818,7 @@ impl serde::ser::Serializer for RawNumberEmitter {
         _name: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeTupleStruct> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_tuple_variant(
@@ -783,15 +828,15 @@ impl serde::ser::Serializer for RawNumberEmitter {
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeTupleVariant> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeStruct> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 
     fn serialize_struct_variant(
@@ -801,7 +846,7 @@ impl serde::ser::Serializer for RawNumberEmitter {
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant> {
-        unreachable!()
+        Err(Error::ser_error(ErrorCode::InvalidJsonValue))
     }
 }
 
@@ -820,7 +865,25 @@ impl serde::ser::SerializeStruct for SerializeMap {
                     *out_value = Some(tri!(value.serialize(RawNumberEmitter)));
                     Ok(())
                 } else {
-                    unreachable!()
+                    Err(Error::ser_error(ErrorCode::Message(
+                        std::borrow::Cow::Borrowed("unexpected field in RawNumber"),
+                    )))
+                }
+            }
+            MapInner::LazyValue { out_value } => {
+                if key == crate::lazyvalue::TOKEN {
+                    let raw = tri!(value.serialize(MapKeySerializer));
+                    let raw_str = raw.as_str().ok_or_else(|| {
+                        Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                            "expected raw JSON string in LazyValue",
+                        )))
+                    })?;
+                    *out_value = Some(tri!(crate::from_str::<Value>(raw_str)));
+                    Ok(())
+                } else {
+                    Err(Error::ser_error(ErrorCode::Message(
+                        std::borrow::Cow::Borrowed("unexpected field in LazyValue"),
+                    )))
                 }
             }
         }
@@ -829,9 +892,16 @@ impl serde::ser::SerializeStruct for SerializeMap {
     fn end(self) -> Result<Value> {
         match self.map {
             MapInner::Object { .. } => serde::ser::SerializeMap::end(self),
-            MapInner::RawNumber { out_value, .. } => {
-                Ok(out_value.expect("number value was not emitted"))
-            }
+            MapInner::RawNumber { out_value, .. } => out_value.ok_or_else(|| {
+                Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                    "number value was not emitted",
+                )))
+            }),
+            MapInner::LazyValue { out_value, .. } => out_value.ok_or_else(|| {
+                Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                    "lazy value was not emitted",
+                )))
+            }),
         }
     }
 }

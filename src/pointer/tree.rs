@@ -82,6 +82,7 @@ pub(crate) enum PointerTreeInner {
     Empty,
     Key(MultiKey),
     Index(MultiIndex),
+    Both(MultiKey, MultiIndex),
 }
 
 // Note: support the repeat path
@@ -100,33 +101,51 @@ impl PointerTreeNode {
         let iter = path.into_iter();
         for p in iter {
             if let Some(key) = p.as_key() {
-                if matches!(cur.children, PointerTreeInner::Empty) {
-                    cur.children = PointerTreeInner::Key(HashMap::new());
-                }
-                cur = cur.insert_key(key)
+                cur = cur.insert_key(key);
             } else if let Some(index) = p.as_index() {
-                if matches!(cur.children, PointerTreeInner::Empty) {
-                    cur.children = PointerTreeInner::Index(HashMap::new());
-                }
-                cur = cur.insert_index(index)
+                cur = cur.insert_index(index);
             }
         }
         cur.order.push(order);
     }
 
     fn insert_key(&mut self, key: &str) -> &mut Self {
-        if let PointerTreeInner::Key(mkey) = &mut self.children {
-            mkey.entry(FastStr::new(key)).or_insert(Self::default())
-        } else {
-            unreachable!()
+        match std::mem::take(&mut self.children) {
+            PointerTreeInner::Empty => {
+                self.children = PointerTreeInner::Key(HashMap::new());
+            }
+            PointerTreeInner::Index(midx) => {
+                self.children = PointerTreeInner::Both(HashMap::new(), midx);
+            }
+            other => {
+                self.children = other;
+            }
+        }
+        match &mut self.children {
+            PointerTreeInner::Key(mkey) | PointerTreeInner::Both(mkey, _) => {
+                mkey.entry(FastStr::new(key)).or_default()
+            }
+            _ => unreachable!(),
         }
     }
 
     fn insert_index(&mut self, idx: usize) -> &mut Self {
-        if let PointerTreeInner::Index(midx) = &mut self.children {
-            midx.entry(idx).or_insert(Self::default())
-        } else {
-            unreachable!()
+        match std::mem::take(&mut self.children) {
+            PointerTreeInner::Empty => {
+                self.children = PointerTreeInner::Index(HashMap::new());
+            }
+            PointerTreeInner::Key(mkey) => {
+                self.children = PointerTreeInner::Both(mkey, HashMap::new());
+            }
+            other => {
+                self.children = other;
+            }
+        }
+        match &mut self.children {
+            PointerTreeInner::Index(midx) | PointerTreeInner::Both(_, midx) => {
+                midx.entry(idx).or_default()
+            }
+            _ => unreachable!(),
         }
     }
 }

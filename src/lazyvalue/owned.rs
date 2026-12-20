@@ -231,19 +231,28 @@ impl LazyRaw {
     }
 
     fn as_raw_number(&self) -> Option<RawNumber> {
-        if self.raw.as_bytes()[0] == b'-' || self.raw.as_bytes()[0].is_ascii_digit() {
-            Some(RawNumber::from_faststr(self.raw.clone()))
+        let trimmed = self
+            .raw
+            .trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'-' || b.is_ascii_digit())
+        {
+            Some(RawNumber::from_faststr(FastStr::new(trimmed)))
         } else {
             None
         }
     }
 
     fn get_type(&self) -> JsonType {
-        match self.raw.as_bytes()[0] {
-            b'-' | b'0'..=b'9' => JsonType::Number,
-            b'"' => JsonType::String,
-            b'[' => JsonType::Array,
-            b'{' => JsonType::Object,
+        match self.raw.as_bytes().first().copied() {
+            Some(b'-' | b'0'..=b'9') => JsonType::Number,
+            Some(b'"') => JsonType::String,
+            Some(b'[') => JsonType::Array,
+            Some(b'{') => JsonType::Object,
+            Some(b't' | b'f') => JsonType::Boolean,
+            Some(b'n') => JsonType::Null,
             _ => unreachable!("invalid raw json value"),
         }
     }
@@ -378,6 +387,7 @@ impl JsonValueTrait for OwnedLazyValue {
     fn as_raw_number(&self) -> Option<crate::RawNumber> {
         match &self.0 {
             LazyPacked::Raw(raw) => raw.as_raw_number(),
+            LazyPacked::Parsed(Parsed::Number(n)) => Some(crate::RawNumber::new(&n.to_string())),
             _ => None,
         }
     }
@@ -539,14 +549,18 @@ impl OwnedLazyValue {
             JsonSlice::FastStr(f) => f.clone(),
         };
 
-        if status == HasEsc::None {
-            Self(LazyPacked::NonEscStrRaw(raw))
-        } else {
-            Self(LazyPacked::Raw(LazyRaw {
-                raw,
-                parsed: AtomicPtr::new(std::ptr::null_mut()),
-            }))
+        match raw.as_bytes().first().copied() {
+            Some(b't') => return Self(LazyPacked::Parsed(Parsed::Bool(true))),
+            Some(b'f') => return Self(LazyPacked::Parsed(Parsed::Bool(false))),
+            Some(b'n') => return Self(LazyPacked::Parsed(Parsed::Null)),
+            Some(b'"') if status == HasEsc::None => return Self(LazyPacked::NonEscStrRaw(raw)),
+            _ => {}
         }
+
+        Self(LazyPacked::Raw(LazyRaw {
+            raw,
+            parsed: AtomicPtr::new(std::ptr::null_mut()),
+        }))
     }
 
     fn get_mut_from_raw<I: Index>(&mut self, index: I) -> Option<&mut Self> {
@@ -579,8 +593,12 @@ impl OwnedLazyValue {
 impl<'de> From<LazyValue<'de>> for OwnedLazyValue {
     fn from(lv: LazyValue<'de>) -> Self {
         let raw = lv.raw.as_faststr();
-        if lv.inner.no_escaped() && raw.as_bytes()[0] == b'"' {
-            return Self(LazyPacked::NonEscStrRaw(raw));
+        match raw.as_bytes().first().copied() {
+            Some(b't') => return Self(LazyPacked::Parsed(Parsed::Bool(true))),
+            Some(b'f') => return Self(LazyPacked::Parsed(Parsed::Bool(false))),
+            Some(b'n') => return Self(LazyPacked::Parsed(Parsed::Null)),
+            Some(b'"') if lv.inner.no_escaped() => return Self(LazyPacked::NonEscStrRaw(raw)),
+            _ => {}
         }
 
         Self(LazyPacked::Raw(LazyRaw {
@@ -592,7 +610,10 @@ impl<'de> From<LazyValue<'de>> for OwnedLazyValue {
 
 impl Display for OwnedLazyValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:?}", crate::to_string(self))
+        match crate::to_string(self) {
+            Ok(s) => f.write_str(&s),
+            Err(_) => Err(fmt::Error),
+        }
     }
 }
 

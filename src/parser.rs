@@ -301,7 +301,7 @@ where
         // check errors, if exceed, the reason must be eof, and begin parsing the padding chars
         let mut index = self.error_index();
         let len = self.read.as_u8_slice().len();
-        if index > len {
+        if index > len || (index == len && self.read.index() > len) {
             reason = EofWhileParsing;
             index = len;
         }
@@ -322,7 +322,11 @@ where
     pub fn parse_number(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
         let neg = first == b'-';
-        let mut now = reader.index() - (!neg as usize);
+        let mut now = if neg {
+            reader.index()
+        } else {
+            reader.index().saturating_sub(1)
+        };
         let data = reader.as_u8_slice();
         let ret = parse_number(data, &mut now, neg);
         reader.set_index(now);
@@ -333,7 +337,11 @@ where
     pub fn parse_float32(&mut self, first: u8) -> Result<f32> {
         let reader = &mut self.read;
         let neg = first == b'-';
-        let mut now = reader.index() - (!neg as usize);
+        let mut now = if neg {
+            reader.index()
+        } else {
+            reader.index().saturating_sub(1)
+        };
         let data = reader.as_u8_slice();
         let ret = parse_float32(data, &mut now, neg);
         reader.set_index(now);
@@ -1480,7 +1488,7 @@ where
 
     #[inline(always)]
     fn skip_number_unsafe(&mut self) -> Result<()> {
-        let _ = self.get_next_token(*b"]},", 0);
+        let _ = self.get_next_token(*b"]}, \t\r\n", 0);
         Ok(())
     }
 
@@ -1716,11 +1724,20 @@ where
         }
 
         // deal with the empty object
-        match self.get_next_token(*b"\"}", 1) {
-            Some(b'"') => {}
-            Some(b'}') => return perr!(self, GetInEmptyObject),
-            None => return perr!(self, EofWhileParsing),
-            Some(_) => unreachable!(),
+        if checked {
+            match self.skip_space() {
+                Some(b'"') => {}
+                Some(b'}') => return perr!(self, GetInEmptyObject),
+                None => return perr!(self, EofWhileParsing),
+                _ => return perr!(self, ExpectObjectKeyOrEnd),
+            }
+        } else {
+            match self.get_next_token(*b"\"}", 1) {
+                Some(b'"') => {}
+                Some(b'}') => return perr!(self, GetInEmptyObject),
+                None => return perr!(self, EofWhileParsing),
+                Some(_) => unreachable!(),
+            }
         }
 
         loop {
@@ -1773,12 +1790,10 @@ where
             None => return perr!(self, EofWhileParsing),
         }
 
-        if checked {
-            match self.skip_space_peek() {
-                Some(b']') => return perr!(self, GetInEmptyArray),
-                Some(_) => {}
-                None => return perr!(self, EofWhileParsing),
-            }
+        match self.skip_space_peek() {
+            Some(b']') => return perr!(self, GetInEmptyArray),
+            Some(_) => {}
+            None => return perr!(self, EofWhileParsing),
         }
 
         while count > 0 {
@@ -1870,25 +1885,39 @@ where
         let slice: &'de [u8];
 
         let mut status = ParseStatus::None;
+        let need_full = !node.order.is_empty();
         match &node.children {
             PointerTreeInner::Empty => {
                 status = self.skip_one(true)?.1;
             }
             PointerTreeInner::Index(midxs) => {
-                self.get_many_index(midxs, strbuf, out, remain, is_safe)?
+                self.get_many_index(midxs, strbuf, out, remain, is_safe, need_full)?
             }
             PointerTreeInner::Key(mkeys) => {
-                self.get_many_keys(mkeys, strbuf, out, remain, is_safe)?
+                self.get_many_keys(mkeys, strbuf, out, remain, is_safe, need_full)?
             }
+            PointerTreeInner::Both(mkeys, midxs) => match ch {
+                Some(b'{') => self.get_many_keys(mkeys, strbuf, out, remain, is_safe, need_full)?,
+                Some(b'[') => {
+                    self.get_many_index(midxs, strbuf, out, remain, is_safe, need_full)?
+                }
+                Some(peek) => {
+                    self.read.eat(1);
+                    return Err(self.peek_invalid_type(peek, &"a JSON object or array"));
+                }
+                None => return perr!(self, EofWhileParsing),
+            },
         };
 
         if !node.order.is_empty() {
             slice = self.read.slice_unchecked(start, self.read.index());
             let lv = LazyValue::new(slice.into(), status.into());
             for p in &node.order {
+                if out[*p].is_none() {
+                    *remain -= 1;
+                }
                 out[*p] = Some(lv.clone());
             }
-            *remain -= node.order.len();
         }
         Ok(())
     }
@@ -1901,6 +1930,7 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        need_full: bool,
     ) -> Result<()> {
         // `parse_str` only clears the buffer before copying an escaped key, so a
         // key parsed earlier (by the caller or an earlier sibling) can leave its
@@ -1931,9 +1961,13 @@ where
         loop {
             let key = self.parse_str(strbuf)?;
             self.parse_object_clo()?;
-            if let Some(val) = mkeys.get(key.deref()) {
+            if let Some(val) = if *remain > 0 {
+                mkeys.get(key.deref())
+            } else {
+                None
+            } {
                 self.get_many_rec(val, out, strbuf, remain, checked)?;
-                if *remain == 0 {
+                if *remain == 0 && !need_full {
                     break;
                 }
             } else if checked {
@@ -1994,6 +2028,7 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        need_full: bool,
     ) -> Result<()> {
         match self.skip_space() {
             Some(b'[') => {}
@@ -2010,10 +2045,10 @@ where
         }
 
         loop {
-            if let Some(val) = midx.get(&index) {
+            if let Some(val) = if *remain > 0 { midx.get(&index) } else { None } {
                 self.get_many_rec(val, out, strbuf, remain, checked)?;
                 visited += 1;
-                if *remain == 0 {
+                if *remain == 0 && !need_full {
                     break;
                 }
             } else if checked {
@@ -2114,7 +2149,9 @@ where
             }
             // for correctness, we will parse the whole object or array.
             b'[' => {
-                self.read.backward(1);
+                if self.read.index() > 0 {
+                    self.read.backward(1);
+                }
 
                 match self.skip_one(true) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Seq, exp),
@@ -2122,7 +2159,9 @@ where
                 }
             }
             b'{' => {
-                self.read.backward(1);
+                if self.read.index() > 0 {
+                    self.read.backward(1);
+                }
                 match self.skip_one(true) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Map, exp),
                     Err(err) => return err,
@@ -2146,11 +2185,21 @@ where
             );
         }
 
+        let template = schema.clone();
         let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
-        self.get_by_schema_rec(schema, &mut strbuf)
+        self.get_by_schema_rec(&template, schema, &mut strbuf, 0)
     }
 
-    fn get_by_schema_rec(&mut self, schema: &mut crate::Value, strbuf: &mut Vec<u8>) -> Result<()> {
+    fn get_by_schema_rec(
+        &mut self,
+        template: &crate::Value,
+        schema: &mut crate::Value,
+        strbuf: &mut Vec<u8>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_ALLOWED_DEPTH as usize {
+            return perr!(self, RecursionLimitExceeded);
+        }
         let ch = self.skip_space_peek();
         if ch.is_none() {
             return perr!(self, EofWhileParsing);
@@ -2159,18 +2208,21 @@ where
         let mut should_replace = true;
         let start = self.read.index();
 
-        match (schema.as_object_mut(), ch) {
-            (Some(object), Some(b'{')) => {
-                let mut key_values = HashMap::new();
-                for (key, value) in object.iter_mut() {
-                    key_values.insert(key, value);
-                }
-
-                // We should replace the schema object if the object is empty
-                should_replace = key_values.is_empty();
+        match (crate::JsonContainerTrait::as_object(template), ch) {
+            (Some(tmpl_obj), Some(b'{')) => {
+                // We should replace the schema object if the template object is empty
+                should_replace = tmpl_obj.is_empty();
                 if should_replace {
                     self.skip_one(true)?;
                 } else {
+                    if !schema.is_object() {
+                        *schema = template.clone();
+                    }
+                    let object = schema.as_object_mut().expect("schema must be object");
+                    let mut key_values = HashMap::new();
+                    for (key, value) in object.iter_mut() {
+                        key_values.insert(key, value);
+                    }
                     self.read.eat(1);
                     match self.skip_space() {
                         Some(b'"') => {}
@@ -2183,8 +2235,10 @@ where
                     loop {
                         let key = self.parse_str(strbuf)?;
                         self.parse_object_clo()?;
-                        if let Some(val) = key_values.get_mut(key.deref()) {
-                            self.get_by_schema_rec(val, strbuf)?;
+                        if let (Some(tmpl_val), Some(val)) =
+                            (tmpl_obj.get(&key.deref()), key_values.get_mut(key.deref()))
+                        {
+                            self.get_by_schema_rec(tmpl_val, val, strbuf, depth + 1)?;
                         } else {
                             self.skip_one(true)?;
                         }

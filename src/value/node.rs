@@ -596,7 +596,18 @@ impl Value {
             Meta::RAWNUM_FASTSTR | Meta::RAWNUM_NODE => ValueMut::RawNum,
             Meta::ARR_MUT => ValueMut::Array(unsafe { Arc::make_mut(&mut self.data.arr_own) }),
             Meta::OBJ_MUT => ValueMut::Object(unsafe { Arc::make_mut(&mut self.data.obj_own) }),
-            Meta::ROOT_NODE | Meta::EMPTY_ARR | Meta::EMPTY_OBJ => {
+            Meta::ROOT_NODE => match self.unpack_ref() {
+                ValueDetail::Root(indom) => match indom.node.meta.get_type() {
+                    Meta::STR_NODE => ValueMut::Str,
+                    Meta::RAWNUM_NODE => ValueMut::RawNum,
+                    _ => {
+                        self.to_mut();
+                        self.as_mut()
+                    }
+                },
+                _ => unreachable!("ROOT_NODE must unpack to ValueDetail::Root"),
+            },
+            Meta::EMPTY_ARR | Meta::EMPTY_OBJ => {
                 /* convert to mutable */
                 self.to_mut();
                 self.as_mut()
@@ -984,8 +995,7 @@ impl JsonValueMutTrait for Value {
     where
         P::Item: Index,
     {
-        let mut path = path.into_iter();
-        let mut value = self.get_mut(path.next().unwrap())?;
+        let mut value = self;
         for index in path {
             value = value.get_mut(index)?;
         }
@@ -1211,6 +1221,7 @@ impl Value {
         match self.as_ref2() {
             ValueRefInner::Array(arr) => arr.len(),
             ValueRefInner::Object(obj) => obj.len(),
+            ValueRefInner::ObjectOwned(obj) => obj.len(),
             ValueRefInner::Str(s) => s.len(),
             _ => 0,
         }

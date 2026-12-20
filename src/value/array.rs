@@ -75,9 +75,11 @@ impl Array {
     /// Panics if the new capacity exceeds `isize::MAX` bytes.
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut array = Self::new();
-        array.reserve(capacity);
-        array
+        if capacity == 0 {
+            Self::new()
+        } else {
+            Array(Value::new_array_with(capacity))
+        }
     }
 
     /// Reserves capacity for at least `additional` more elements to be inserted
@@ -652,17 +654,17 @@ pub struct IntoIter {
 impl IntoIter {
     pub fn as_mut_slice(&mut self) -> &mut [Value] {
         if let ValueMut::Array(array) = self.array.0.as_mut() {
-            array.as_mut_slice()
+            &mut array.as_mut_slice()[self.index..self.len]
         } else {
             panic!("Array::as_mut_slice: not an array");
         }
     }
 
     pub fn as_slice(&self) -> &[Value] {
-        if let ValueRefInner::Array(array) = self.array.0.as_ref2() {
-            array
-        } else {
-            panic!("Array::as_slice: not an array");
+        match self.array.0.as_ref2() {
+            ValueRefInner::Array(array) => &array[self.index..self.len],
+            ValueRefInner::EmptyArray => &[],
+            _ => panic!("Array::as_slice: not an array"),
         }
     }
 }
