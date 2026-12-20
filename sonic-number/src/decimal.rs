@@ -208,10 +208,27 @@ impl Decimal {
     }
 }
 
+#[inline]
+fn compute_decimal_point(
+    untrimmed_digits: usize,
+    frac_len: usize,
+    exp_num: i32,
+    neg_exp: bool,
+) -> i32 {
+    let mut dp = (untrimmed_digits as i64).saturating_sub(frac_len as i64);
+    dp = if neg_exp {
+        dp.saturating_sub(exp_num as i64)
+    } else {
+        dp.saturating_add(exp_num as i64)
+    };
+    dp.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 /// Parse a big integer representation of the float as a decimal.
 pub fn parse_decimal(mut s: &[u8]) -> Decimal {
     let mut d = Decimal::default();
     let start = s;
+    let mut frac_len: usize = 0;
 
     while let Some((&b'0', s_next)) = s.split_first() {
         s = s_next;
@@ -238,8 +255,9 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
             s = &s[8..];
         }
         s = s.parse_digits(|digit| d.try_add_digit(digit));
-        d.decimal_point = s.len() as i32 - first.len() as i32;
+        frac_len = first.len() - s.len();
     }
+    let untrimmed_digits = d.num_digits;
     if d.num_digits != 0 {
         // Ignore the trailing zeros if there are any
         let mut n_trailing_zeros = 0;
@@ -250,35 +268,32 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 break;
             }
         }
-        d.decimal_point += n_trailing_zeros as i32;
         d.num_digits -= n_trailing_zeros;
-        d.decimal_point += d.num_digits as i32;
         if d.num_digits > Decimal::MAX_DIGITS {
             d.truncated = true;
             d.num_digits = Decimal::MAX_DIGITS;
         }
     }
+    let mut exp_num = 0_i32;
+    let mut neg_exp = false;
     if let Some((&ch, s_next)) = s.split_first() {
         if ch == b'e' || ch == b'E' {
             s = s_next;
-            let mut neg_exp = false;
             if let Some((&ch, s_next)) = s.split_first() {
                 neg_exp = ch == b'-';
                 if ch == b'-' || ch == b'+' {
                     s = s_next;
                 }
             }
-            let mut exp_num = 0_i32;
 
             s.parse_digits(|digit| {
                 if exp_num < 0x10000 {
                     exp_num = 10 * exp_num + digit as i32;
                 }
             });
-
-            d.decimal_point += if neg_exp { -exp_num } else { exp_num };
         }
     }
+    d.decimal_point = compute_decimal_point(untrimmed_digits, frac_len, exp_num, neg_exp);
     for i in d.num_digits..Decimal::MAX_DIGITS_WITHOUT_OVERFLOW {
         d.digits[i] = 0;
     }
@@ -362,4 +377,21 @@ fn number_of_digits_decimal_left_shift(d: &Decimal, mut shift: usize) -> usize {
         }
     }
     num_new_digits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_decimal_point;
+
+    #[test]
+    fn decimal_point_cancels_before_clamping() {
+        // 1.0000000000000001 followed by (2^31 - 16) zeros:
+        // untrimmed_digits = 2^31 + 1, frac_len = 2^31 -> exact decimal point is 1.
+        let frac = 1usize << 31;
+        assert_eq!(compute_decimal_point(frac + 1, frac, 0, false), 1);
+        // Huge fractional length with zero significant digits clamps to i32::MIN (32 & 64-bit safe).
+        assert_eq!(compute_decimal_point(0, frac + 1, 0, false), i32::MIN);
+        // Huge integer length clamps to i32::MAX (32 & 64-bit safe).
+        assert_eq!(compute_decimal_point(frac + 1, 0, 0, false), i32::MAX);
+    }
 }
