@@ -326,8 +326,15 @@ impl<'de, 'a> Deserializer<'de> for &'a Number {
 impl From<ParserNumber> for Number {
     fn from(value: ParserNumber) -> Self {
         let n = match value {
-            ParserNumber::Float(f) => N::Float(f),
+            ParserNumber::Float(f) => {
+                assert!(
+                    f.is_finite(),
+                    "Number::from(ParserNumber): float must be finite"
+                );
+                N::Float(f)
+            }
             ParserNumber::Unsigned(u) => N::PosInt(u),
+            ParserNumber::Signed(i) if i >= 0 => N::PosInt(i as u64),
             ParserNumber::Signed(i) => N::NegInt(i),
         };
         Number { n }

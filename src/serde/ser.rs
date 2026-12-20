@@ -121,12 +121,14 @@ macro_rules! impl_serialize_key_int {
 }
 
 macro_rules! impl_serialize_float_key {
-    ($($method:ident($ty:ty, $label:literal);)*) => {
+    ($($method:ident($ty:ty, $writer:ident, $label:literal);)*) => {
         $(
             fn $method(self, value: $ty) -> Result<String> {
                 if value.is_finite() {
-                    let mut buf = zmij::Buffer::new();
-                    Ok(buf.format_finite(value).to_owned())
+                    let mut buf = Vec::with_capacity(32);
+                    CompactFormatter.$writer(&mut buf, value).map_err(Error::io)?;
+                    // SAFETY: CompactFormatter float output is strictly ASCII
+                    Ok(unsafe { String::from_utf8_unchecked(buf) })
                 } else {
                     Err(key_must_be_str_or_num(Unexpected::Other($label)))
                 }
@@ -310,26 +312,15 @@ where
     }
 
     #[inline]
-    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
         tri!(self
             .formatter
             .begin_array(&mut self.writer)
             .map_err(Error::io));
-        if len == Some(0) {
-            tri!(self
-                .formatter
-                .end_array(&mut self.writer)
-                .map_err(Error::io));
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::Empty),
-            })
-        } else {
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::First),
-            })
-        }
+        Ok(Compound::Map {
+            ser: self,
+            state: MapState::Stream(State::First),
+        })
     }
 
     #[inline]
@@ -388,15 +379,6 @@ where
                     next_key: None,
                 },
             })
-        } else if len == Some(0) {
-            tri!(self
-                .formatter
-                .end_object(&mut self.writer)
-                .map_err(Error::io));
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::Empty),
-            })
         } else {
             Ok(Compound::Map {
                 ser: self,
@@ -408,9 +390,10 @@ where
     #[inline]
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
         match name {
-            crate::serde::rawnumber::TOKEN | crate::lazyvalue::TOKEN => {
-                Ok(Compound::RawValue { ser: self })
-            }
+            crate::serde::rawnumber::TOKEN | crate::lazyvalue::TOKEN => Ok(Compound::RawValue {
+                ser: self,
+                emitted: false,
+            }),
             _ => self.serialize_map(Some(len)),
         }
     }
@@ -488,7 +471,11 @@ where
                 debug_assert!(adapter.error.is_none());
             }
             Err(fmt::Error) => {
-                return Err(Error::io(adapter.error.expect("there should be an error")))
+                return Err(adapter.error.map(Error::io).unwrap_or_else(|| {
+                    Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                        "a Display implementation returned an error unexpectedly",
+                    )))
+                }));
             }
         }
         tri!(self
@@ -518,6 +505,7 @@ pub enum Compound<'a, W: 'a, F: 'a> {
 
     RawValue {
         ser: &'a mut Serializer<W, F>,
+        emitted: bool,
     },
 }
 
@@ -558,12 +546,13 @@ where
             .formatter
             .begin_object_value(&mut ser.writer)
             .map_err(Error::io));
-        // Safety: serializer only emits valid UTF-8
-        let raw = unsafe { str::from_utf8_unchecked(&value_buf) };
-        tri!(ser
-            .formatter
-            .write_raw_value(&mut ser.writer, raw)
-            .map_err(Error::io));
+        match str::from_utf8(&value_buf) {
+            Ok(raw) => tri!(ser
+                .formatter
+                .write_raw_value(&mut ser.writer, raw)
+                .map_err(Error::io)),
+            Err(_) => tri!(ser.writer.write_all(&value_buf).map_err(Error::io)),
+        }
         tri!(ser
             .formatter
             .end_object_value(&mut ser.writer)
@@ -700,10 +689,7 @@ where
                     ser.formatter.end_object(&mut ser.writer).map_err(Error::io)
                 }
 
-                MapState::Sorted { entries, next_key } => {
-                    debug_assert!(next_key.is_none());
-                    write_sorted_entries(ser, entries)
-                }
+                MapState::Sorted { .. } => unreachable!(),
             },
 
             Compound::RawValue { .. } => unreachable!(),
@@ -823,9 +809,11 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::serialize_entry(self, key, value),
 
-            Compound::RawValue { ser, .. } => {
+            Compound::RawValue { ser, emitted } => {
                 if key == crate::serde::rawnumber::TOKEN || key == crate::lazyvalue::TOKEN {
-                    value.serialize(RawValueStrEmitter(ser))
+                    tri!(value.serialize(RawValueStrEmitter(ser)));
+                    *emitted = true;
+                    Ok(())
                 } else {
                     Err(invalid_raw_value())
                 }
@@ -838,7 +826,13 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::end(self),
 
-            Compound::RawValue { .. } => Ok(()),
+            Compound::RawValue { emitted, .. } => {
+                if emitted {
+                    Ok(())
+                } else {
+                    Err(invalid_raw_value())
+                }
+            }
         }
     }
 }
@@ -881,7 +875,12 @@ where
 
                 MapState::Sorted { entries, next_key } => {
                     debug_assert!(next_key.is_none());
-                    write_sorted_entries(ser, entries)
+                    tri!(write_sorted_entries(ser, entries));
+                    tri!(ser
+                        .formatter
+                        .end_object_value(&mut ser.writer)
+                        .map_err(Error::io));
+                    ser.formatter.end_object(&mut ser.writer).map_err(Error::io)
                 }
             },
 
@@ -952,8 +951,8 @@ impl serde::Serializer for SortedKeySerializer {
     }
 
     impl_serialize_float_key! {
-        serialize_f32(f32, "NaN or Infinite f32");
-        serialize_f64(f64, "NaN or Infinite f64");
+        serialize_f32(f32, write_f32, "NaN or Infinite f32");
+        serialize_f64(f64, write_f64, "NaN or Infinite f64");
     }
 
     #[inline]
@@ -1066,7 +1065,14 @@ impl serde::Serializer for SortedKeySerializer {
     where
         T: ?Sized + Display,
     {
-        Ok(value.to_string())
+        use std::fmt::Write;
+        let mut s = String::new();
+        write!(&mut s, "{value}").map_err(|_| {
+            Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                "a Display implementation returned an error unexpectedly",
+            )))
+        })?;
+        Ok(s)
     }
 }
 
@@ -1400,7 +1406,14 @@ impl<'a, W: WriteExt, F: Formatter> ser::Serializer for RawValueStrEmitter<'a, W
     where
         T: ?Sized + Display,
     {
-        self.serialize_str(&value.to_string())
+        use std::fmt::Write;
+        let mut s = String::new();
+        write!(&mut s, "{value}").map_err(|_| {
+            Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                "a Display implementation returned an error unexpectedly",
+            )))
+        })?;
+        self.serialize_str(&s)
     }
 }
 
@@ -1497,6 +1510,9 @@ where
     T: ?Sized + Serialize,
 {
     let vec = tri!(to_vec(value));
+    if vec.is_empty() {
+        return Err(invalid_raw_value());
+    }
     // Safety: serializer only emits valid UTF-8
     let string = unsafe { String::from_utf8_unchecked(vec) };
 

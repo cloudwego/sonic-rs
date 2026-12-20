@@ -68,10 +68,9 @@ where
     #[inline(always)]
     unsafe fn flush_len(&mut self, additional: usize) -> io::Result<()> {
         self.buffer.flush_len(additional)?;
-        self.inner.write_all(&self.buffer)?;
+        let res = self.inner.write_all(&self.buffer);
         self.buffer.clear();
-
-        Ok(())
+        res
     }
 }
 
@@ -127,6 +126,10 @@ impl WriteExt for Writer<&mut BytesMut> {
 
 impl<W: WriteExt + ?Sized> WriteExt for IoBufWriter<W> {
     fn reserve_with(&mut self, additional: usize) -> io::Result<&mut [MaybeUninit<u8>]> {
+        if !self.buffer().is_empty() {
+            use io::Write;
+            self.flush()?;
+        }
         self.get_mut().reserve_with(additional)
     }
 

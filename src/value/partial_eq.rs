@@ -16,7 +16,11 @@ impl PartialEq for Value {
             ValueRefInner::Null => other.is_null(),
             ValueRefInner::Bool(a) => other.as_bool() == Some(a),
             ValueRefInner::Number(_) | ValueRefInner::RawNum(_) => {
-                other.as_number() == self.as_number()
+                match (self.as_number(), other.as_number()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => self.as_raw_number() == other.as_raw_number(),
+                    _ => false,
+                }
             }
             ValueRefInner::Str(a) => other.as_str() == Some(a),
             ValueRefInner::Array(_) | ValueRefInner::EmptyArray => {

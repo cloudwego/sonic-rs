@@ -631,9 +631,10 @@ mod test {
         ignored: IgnoredAny,
     }
 
-    fn gen_keys_json() -> String {
-        r#"
-        {   "invalid utf8 here": "invalid utf8 here",
+    fn gen_keys_json() -> Vec<u8> {
+        let mut out = Vec::new();
+        let raw = br#"
+        {   "invalid utf8 here": "valid value",
             "bytes": [1,2,3],
             "string": "hello",
 
@@ -667,11 +668,19 @@ mod test {
 
             "ignored": "ignored"
         }
-        "#
-        .to_string()
-        .replace("invalid utf8", unsafe {
-            std::str::from_utf8_unchecked(&[0xff, 0xff, 0xff][..])
-        })
+        "#;
+        let needle = b"invalid utf8";
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i..].starts_with(needle) {
+                out.extend_from_slice(&[0xff, 0xff, 0xff]);
+                i += needle.len();
+            } else {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+        out
     }
 
     impl<'de> serde::de::Deserialize<'de> for MapKeys<'de> {
@@ -736,8 +745,8 @@ mod test {
     #[test]
     fn test_parse_map_keys() {
         let s = gen_keys_json();
-        let expect: MapKeys = serde_json::from_str(&s).unwrap();
-        let got: MapKeys = crate::from_str(&s).unwrap();
+        let expect: MapKeys = serde_json::from_slice(&s).unwrap();
+        let got: MapKeys = crate::from_slice(&s).unwrap();
         assert_eq!(expect, got);
     }
 

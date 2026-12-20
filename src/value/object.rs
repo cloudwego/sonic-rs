@@ -8,7 +8,7 @@ use super::{
     node::{ValueMut, ValueRefInner},
     value_trait::JsonValueTrait,
 };
-use crate::{serde::tri, util::reborrow::DormantMutRef, value::node::Value};
+use crate::{util::reborrow::DormantMutRef, value::node::Value};
 
 /// Represents the JSON object. The inner implement is a key-value array. Its order is as same as
 /// origin JSON.
@@ -56,8 +56,33 @@ impl PartialEq for Object {
         if self.len() != other.len() {
             return false;
         }
-        // because we allow duplicated keys in object, so we need to compare by `get`
-        self.iter().all(|(k, _)| other.get(&k) == self.get(&k))
+        if self.is_empty() {
+            return true;
+        }
+        // Fast path when both sides have unique keys (maps): order-independent key->value lookup.
+        if matches!(
+            (self.0.as_ref2(), other.0.as_ref2()),
+            (ValueRefInner::ObjectOwned(_), ValueRefInner::ObjectOwned(_))
+        ) {
+            return self.iter().all(|(k, v)| other.get(&k) == Some(v));
+        }
+        // General path: symmetric multiset equality over (key, value) pairs so duplicate keys
+        // preserve reflexivity, symmetry, and transitivity.
+        let mut matched = vec![false; other.len()];
+        for (k, v) in self.iter() {
+            let mut found = false;
+            for (idx, (ok, ov)) in other.iter().enumerate() {
+                if !matched[idx] && ok == k && ov == v {
+                    matched[idx] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -372,18 +397,19 @@ impl Object {
     /// ```
     #[inline]
     pub fn entry<'a, Q: AsRef<str> + ?Sized>(&'a mut self, key: &'a Q) -> Entry<'a> {
+        let key_str = key.as_ref();
         let (obj, dormant_obj) = DormantMutRef::new(self);
-        match obj.0.get_key_mut(key.as_ref()) {
+        match obj.0.get_key_mut(key_str) {
             None => {
                 // check flat
-                let key = Value::copy_str(key.as_ref());
+                let key = Value::copy_str(key_str);
                 Entry::Vacant(VacantEntry {
                     key,
                     dormant_obj,
                     _marker: PhantomData,
                 })
             }
-            Some(handle) => Entry::Occupied(OccupiedEntry::new(handle, key.as_ref(), dormant_obj)),
+            Some(handle) => Entry::Occupied(OccupiedEntry::new(handle, key_str, dormant_obj)),
         }
     }
 
@@ -823,6 +849,12 @@ impl<'a> Iterator for Iter<'a> {
             IterInner::Slice(iter) => iter.next().map(|(k, v)| (k.as_str().unwrap(), v)),
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for Iter<'a> {
@@ -850,6 +882,12 @@ impl<'a> Iterator for IterMut<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(k, v)| (k.as_str(), v))
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for IterMut<'a> {
@@ -870,6 +908,12 @@ impl<'a> Iterator for Keys<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(k, _)| k)
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for Keys<'a> {
@@ -889,6 +933,12 @@ macro_rules! impl_value_iter {
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
                 self.0.next().map(|(_, v)| v)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.len();
+                (len, Some(len))
             }
         }
 
@@ -958,12 +1008,7 @@ impl serde::ser::Serialize for Object {
     where
         S: serde::ser::Serializer,
     {
-        use serde::ser::SerializeMap;
-        let mut map = tri!(serializer.serialize_map(Some(self.len())));
-        for (k, v) in self {
-            tri!(map.serialize_entry(k, v));
-        }
-        map.end()
+        self.0.serialize(serializer)
     }
 }
 

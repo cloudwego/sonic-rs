@@ -147,6 +147,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + Write,
     {
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot serialize non-finite f32",
+            ));
+        }
         #[cfg(feature = "non_trailing_zero")]
         {
             const F32_SAFE_GO_JSON_INT_MAX: f32 = {
@@ -200,6 +206,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + Write,
     {
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot serialize non-finite f64",
+            ));
+        }
         #[cfg(feature = "non_trailing_zero")]
         {
             const F64_SAFE_GO_JSON_INT_MAX: f64 = {
@@ -263,7 +275,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + WriteExt,
     {
-        let buf = writer.reserve_with(value.len() * 6 + 32 + 3)?;
+        let required = value
+            .len()
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(32 + 3))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "string length overflow"))?;
+        let buf = writer.reserve_with(required)?;
         let cnt = format_string(value, buf, need_quote);
         unsafe { writer.flush_len(cnt)? };
         Ok(())
@@ -475,7 +492,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + Write,
     {
-        self.current_indent -= 1;
+        self.current_indent = self.current_indent.saturating_sub(1);
 
         if self.has_value {
             tri!(writer.write_all(b"\n"));
@@ -518,7 +535,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + Write,
     {
-        self.current_indent -= 1;
+        self.current_indent = self.current_indent.saturating_sub(1);
 
         if self.has_value {
             tri!(writer.write_all(b"\n"));
