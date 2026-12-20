@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     mem::{size_of, ManuallyDrop},
     ptr::NonNull,
 };
@@ -6,193 +7,187 @@ use std::{
 use super::node::Value;
 
 thread_local! {
-   static NODE_BUF: std::cell::RefCell<Vec<ManuallyDrop<Value>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NODE_BUF: Cell<Vec<ManuallyDrop<Value>>> = const { Cell::new(Vec::new()) };
 }
 
-/// Thread-local buffer ownership. Handles TLS borrow or heap allocation.
-struct TlsBuf {
-    buf: NonNull<Vec<ManuallyDrop<Value>>>,
-    need_drop: bool,
-}
+const MAX_TLS_SIZE: usize = (3 << 20) / size_of::<Value>(); // 3 Mb
 
-impl TlsBuf {
-    const MAX_TLS_SIZE: usize = (3 << 20) / size_of::<Value>(); // 3 Mb
-
-    #[inline]
-    fn with_capacity(n: usize) -> Self {
-        if n >= Self::MAX_TLS_SIZE {
-            let vec = Box::leak(Box::new(Vec::with_capacity(n)));
-            Self {
-                buf: NonNull::from(vec),
-                need_drop: true,
-            }
-        } else {
-            let vec = NODE_BUF.with(|buf| {
-                let mut nodes = buf.borrow_mut();
-                nodes.clear();
-                nodes.reserve(n);
-                (&mut *nodes) as *mut Vec<ManuallyDrop<Value>>
-            });
-
-            Self {
-                buf: NonNull::new(vec).expect("thread-local buffer pointer is non-null"),
-                need_drop: false,
-            }
-        }
-    }
-
-    #[inline]
-    fn as_vec_mut(&mut self) -> &mut Vec<ManuallyDrop<Value>> {
-        unsafe { self.buf.as_mut() }
-    }
-
-    #[inline]
-    #[allow(dead_code)] // Used by NodeBuf::len() under cfg(miri)
-    fn len(&self) -> usize {
-        unsafe { (*self.buf.as_ptr()).len() }
-    }
-}
-
-impl Drop for TlsBuf {
-    fn drop(&mut self) {
-        if self.need_drop {
-            let boxed: Box<Vec<ManuallyDrop<Value>>> = unsafe { Box::from_raw(self.buf.as_ptr()) };
-            drop(boxed);
-        }
-    }
-}
-
-/// Node staging buffer for DOM construction.
+/// Unified, Miri-verified node staging buffer for DOM construction.
 ///
-/// Owns a `TlsBuf` and provides pointer-based or Vec-based access depending
-/// on the build mode:
-/// - **Production** (`cfg(not(miri))`): cached raw pointers avoid store-to-load forwarding stalls
-///   on `Vec`'s `len` field.
-/// - **Miri** (`cfg(miri)`): all access goes through `&mut Vec` to preserve Stacked Borrows
-///   provenance for pointers embedded inside `Value` nodes.
+/// Decomposes a TLS-cached `Vec<ManuallyDrop<Value>>` into raw `(base, end, cap_end)`
+/// pointers with NO co-resident live `Vec` (avoiding Stacked Borrows self-referential
+/// aliasing while eliminating store-to-load forwarding stalls on `len`).
+/// Reconstructs the `Vec` only on `grow` and `Drop`, running the exact same code in
+/// both production and Miri (Stacked & Tree Borrows).
 pub(crate) struct NodeBuf {
-    #[allow(dead_code)]
-    // Owns Vec memory + accessed under cfg(miri); raw pointers alias it otherwise
-    buf: TlsBuf,
-    #[cfg(not(miri))]
     base: *mut ManuallyDrop<Value>,
-    #[cfg(not(miri))]
     end: *mut ManuallyDrop<Value>,
-    #[cfg(not(miri))]
     cap_end: *mut ManuallyDrop<Value>,
 }
 
 impl NodeBuf {
+    #[inline]
     pub fn with_capacity(n: usize) -> Self {
-        let mut buf = TlsBuf::with_capacity(n);
-        #[cfg(not(miri))]
-        {
-            let vec = buf.as_vec_mut();
-            let base = vec.as_mut_ptr();
-            let cap = vec.capacity();
+        let vec = if n >= MAX_TLS_SIZE {
+            Vec::with_capacity(n)
+        } else {
+            let mut v = NODE_BUF.try_with(Cell::take).unwrap_or_default();
+            v.clear();
+            v.reserve(n);
+            v
+        };
+        Self::from_vec(vec, 0)
+    }
+
+    #[inline(always)]
+    fn from_vec(vec: Vec<ManuallyDrop<Value>>, len: usize) -> Self {
+        let mut vec = ManuallyDrop::new(vec);
+        let base = vec.as_mut_ptr();
+        let cap = vec.capacity();
+        unsafe {
             NodeBuf {
-                buf,
                 base,
-                end: base,
-                cap_end: unsafe { base.add(cap) },
+                end: base.add(len),
+                cap_end: base.add(cap),
             }
         }
-        #[cfg(miri)]
-        {
-            NodeBuf { buf }
-        }
+    }
+
+    #[inline(always)]
+    fn cap(&self) -> usize {
+        unsafe { self.cap_end.offset_from(self.base) as usize }
     }
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        #[cfg(miri)]
-        {
-            self.buf.len()
-        }
-        #[cfg(not(miri))]
-        unsafe {
-            self.end.offset_from(self.base) as usize
-        }
+        unsafe { self.end.offset_from(self.base) as usize }
     }
 
     #[inline(always)]
     pub fn node_ref(&mut self, idx: usize) -> &ManuallyDrop<Value> {
-        #[cfg(miri)]
-        {
-            &self.buf.as_vec_mut()[idx]
-        }
-        #[cfg(not(miri))]
-        unsafe {
-            &*self.base.add(idx)
-        }
+        debug_assert!(idx < self.len());
+        unsafe { &*self.base.add(idx) }
     }
 
     #[inline(always)]
     pub fn node_mut(&mut self, idx: usize) -> &mut ManuallyDrop<Value> {
-        #[cfg(miri)]
-        {
-            &mut self.buf.as_vec_mut()[idx]
-        }
-        #[cfg(not(miri))]
-        unsafe {
-            &mut *self.base.add(idx)
-        }
+        debug_assert!(idx < self.len());
+        unsafe { &mut *self.base.add(idx) }
     }
 
-    /// Push a value. Returns false if at capacity.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let cur_len = self.len();
+        let cur_cap = self.cap();
+        let old_base = self.base;
+        // Neutralize `self` before calling `reserve` so unwinding on OOM cannot double-free.
+        let dangling = NonNull::<ManuallyDrop<Value>>::dangling().as_ptr();
+        self.base = dangling;
+        self.end = dangling;
+        self.cap_end = dangling;
+
+        let mut vec = if cur_cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(old_base, cur_len, cur_cap) }
+        };
+        vec.reserve(1);
+        *self = Self::from_vec(vec, cur_len);
+    }
+
+    /// Push a value, growing the backing buffer if needed so behavior never
+    /// depends on previous TLS capacity history.
     #[inline(always)]
     pub fn push(&mut self, val: ManuallyDrop<Value>) -> bool {
-        #[cfg(miri)]
-        {
-            let vec = self.buf.as_vec_mut();
-            if vec.len() == vec.capacity() {
-                return false;
-            }
-            vec.push(val);
-            true
+        if self.end == self.cap_end {
+            self.grow();
         }
-        #[cfg(not(miri))]
-        {
-            if self.end == self.cap_end {
-                false
-            } else {
-                unsafe {
-                    self.end.write(val);
-                    self.end = self.end.add(1);
-                }
-                true
-            }
+        unsafe {
+            self.end.write(val);
+            self.end = self.end.add(1);
         }
+        true
     }
 
     /// Copy `count` nodes starting at index `from` into `dst`.
+    /// Uses `ptr::copy_nonoverlapping` (`llvm.memcpy`) to preserve embedded pointer provenance.
     #[inline(always)]
     pub unsafe fn copy_to(&mut self, from: usize, dst: *mut ManuallyDrop<Value>, count: usize) {
-        #[cfg(miri)]
-        {
-            let src = self.buf.as_vec_mut()[from..from + count].as_ptr();
-            std::ptr::copy_nonoverlapping(src, dst, count);
-        }
-        #[cfg(not(miri))]
-        {
-            let src = self.base.add(from);
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-            super::node::inline_copy_values(src, dst, count);
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-            std::ptr::copy_nonoverlapping(src, dst, count);
-        }
+        debug_assert!(from.checked_add(count).is_some_and(|e| e <= self.len()));
+        let src = self.base.add(from);
+        std::ptr::copy_nonoverlapping(src, dst, count);
     }
 
     /// Truncate the buffer to `new_len`.
     #[inline(always)]
     pub unsafe fn truncate(&mut self, new_len: usize) {
-        #[cfg(miri)]
-        {
-            self.buf.as_vec_mut().set_len(new_len);
+        debug_assert!(new_len <= self.len());
+        self.end = self.base.add(new_len);
+    }
+}
+
+impl Drop for NodeBuf {
+    fn drop(&mut self) {
+        let cap = self.cap();
+        if cap > 0 {
+            // ManuallyDrop<Value> has trivial drop, so len=0 safely reclaims the backing
+            // allocation.
+            let vec = unsafe { Vec::from_raw_parts(self.base, 0, cap) };
+            if cap < MAX_TLS_SIZE {
+                let _ = NODE_BUF.try_with(|c| {
+                    let prev = c.take();
+                    if vec.capacity() >= prev.capacity() {
+                        c.set(vec);
+                    } else {
+                        c.set(prev);
+                    }
+                });
+            }
         }
-        #[cfg(not(miri))]
-        {
-            self.end = self.base.add(new_len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsonValueTrait;
+
+    #[test]
+    fn nodebuf_grow_copy_truncate_and_tls_recycle() {
+        // Drain any existing TLS buffer so `with_capacity(0)` starts at cap == 0 and exercises
+        // every reallocation boundary in `NodeBuf::grow()`.
+        NODE_BUF.with(|c| {
+            let _ = c.take();
+        });
+
+        let mut buf = NodeBuf::with_capacity(0);
+        assert_eq!(buf.len(), 0);
+        for i in 0u64..150 {
+            assert!(buf.push(ManuallyDrop::new(Value::from(i))));
         }
+        assert_eq!(buf.len(), 150);
+        assert_eq!(buf.node_ref(0).as_u64(), Some(0));
+        assert_eq!(buf.node_ref(149).as_u64(), Some(149));
+        *buf.node_mut(75) = ManuallyDrop::new(Value::from(999u64));
+        assert_eq!(buf.node_ref(75).as_u64(), Some(999));
+
+        let mut dst = Vec::<ManuallyDrop<Value>>::with_capacity(50);
+        unsafe {
+            buf.copy_to(50, dst.as_mut_ptr(), 50);
+            dst.set_len(50);
+            buf.truncate(50);
+        }
+        assert_eq!(buf.len(), 50);
+        assert_eq!(dst[0].as_u64(), Some(50));
+        assert_eq!(dst[25].as_u64(), Some(999));
+        assert_eq!(dst[49].as_u64(), Some(99));
+        drop(buf);
+
+        // Next acquisition must reuse the recycled TLS capacity cleanly.
+        let mut buf2 = NodeBuf::with_capacity(16);
+        assert!(buf2.cap() >= 150);
+        assert!(buf2.push(ManuallyDrop::new(Value::from(42u64))));
+        assert_eq!(buf2.node_ref(0).as_u64(), Some(42));
     }
 }

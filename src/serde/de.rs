@@ -372,10 +372,15 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         let (raw, status) = self.parser.skip_one(true)?;
+        if self.parser.read.next_invalid_utf8() < self.parser.read.index() {
+            self.parser.read.check_utf8_final()?;
+        }
+        let s = as_str(raw);
+        let _guard = crate::lazyvalue::de::TrustedSliceGuard::enter(s);
         if status == ParseStatus::HasEscaped {
-            visitor.visit_str(as_str(raw))
+            visitor.visit_str(s)
         } else {
-            visitor.visit_borrowed_str(as_str(raw))
+            visitor.visit_borrowed_str(s)
         }
     }
 
@@ -430,21 +435,38 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                     self.parser.read.check_invalid_utf8();
                 }
             } else {
-                let n = val.parse_with_padding(json, cfg)?;
-                self.parser.read.eat(n);
+                let invalid_pos = self.parser.read.next_invalid_utf8();
+                if invalid_pos != usize::MAX {
+                    // Only feed the valid UTF-8 prefix into `parse_with_padding` so
+                    // `from_utf8_unchecked` inside string parsing NEVER observes invalid
+                    // UTF-8 bytes before returning an error.
+                    let valid_prefix = &json[..invalid_pos.min(json.len())];
+                    match val.parse_with_padding(valid_prefix, cfg) {
+                        Ok(n) => {
+                            self.parser.read.eat(n);
+                        }
+                        Err(err) => {
+                            if err.is_eof() || err.offset() >= valid_prefix.len() {
+                                self.parser.read.check_utf8_final()?;
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let n = val.parse_with_padding(json, cfg)?;
+                    self.parser.read.eat(n);
+                }
             }
         } else {
-            let shared = unsafe {
-                if self.shared.is_none() {
-                    self.shared = Some(Arc::new(Shared::default()));
-                }
-                let shared = self.shared.as_mut().unwrap();
-                let ptr = Arc::as_ptr(shared);
-                // Expose Arc allocation provenance for pack_shared's
-                // Arc::increment_strong_count (needs access via with_exposed_provenance).
-                ptr.expose_provenance();
-                &mut *(ptr as *mut _)
-            };
+            // Reuse `self.shared` only while uniquely owned (`strong_count == 1`).
+            // Once any previously returned `Value` shares the arena, allocate a fresh
+            // `Shared` so `&mut Shared` never aliases an existing `Arc<Shared>`.
+            if self.shared.as_mut().and_then(Arc::get_mut).is_none() {
+                self.shared = Some(Arc::new(Shared::default()));
+            }
+            let shared_arc = self.shared.as_mut().unwrap();
+            Arc::as_ptr(shared_arc).expose_provenance();
+            let shared = Arc::get_mut(shared_arc).unwrap();
             // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
             // copy
             val.parse_without_padding(shared, &mut self.scratch, &mut self.parser)?

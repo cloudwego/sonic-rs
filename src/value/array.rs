@@ -5,8 +5,6 @@ use std::{
     ops::{Deref, DerefMut, RangeBounds},
 };
 
-use ref_cast::RefCast;
-
 use super::node::ValueMut;
 use crate::{
     serde::tri,
@@ -31,11 +29,26 @@ use crate::{
 /// let j = sonic_rs::json!([1, 2, 3]);
 /// assert_eq!(j.as_array().unwrap()[0], 1);
 /// ```
-#[derive(Debug, Eq, PartialEq, Clone, RefCast)]
+#[derive(Debug, Eq, PartialEq, Clone)]
 #[repr(transparent)]
 pub struct Array(pub(crate) Value);
 
 impl Array {
+    /// # Safety
+    /// Caller must ensure `v.is_array()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_ref(v: &Value) -> &Self {
+        debug_assert!(v.is_array());
+        &*(v as *const Value as *const Self)
+    }
+
+    /// # Safety
+    /// Caller must ensure `v.is_array()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_mut(v: &mut Value) -> &mut Self {
+        debug_assert!(v.is_array());
+        &mut *(v as *mut Value as *mut Self)
+    }
     /// Returns the inner [`Value`].
     #[inline]
     pub fn into_value(self) -> Value {

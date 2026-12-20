@@ -19,6 +19,10 @@ impl Shared {
     pub fn set_json(&mut self, json: Vec<u8>) {
         self.json = json;
     }
+
+    pub(crate) fn json_mut_slice(&mut self) -> &mut [u8] {
+        self.json.as_mut_slice()
+    }
 }
 
 // #safety
