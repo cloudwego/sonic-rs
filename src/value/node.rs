@@ -1431,18 +1431,18 @@ impl Value {
         };
         // SAFETY: `smut.json` is not resized, moved, or dropped while `parser` lives,
         // and its heap buffer is a distinct allocation from `Shared` / `Bump`.
-        let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len) };
-        let slice = PaddedSliceRead::new(buf_slice, json);
-        let mut parser = Parser::new(slice).with_config(cfg);
-        let mut vis = DocumentVisitor::new(json.len(), smut);
-        parser.parse_dom(&mut vis, None)?;
-        let idx = parser.read.index();
-        if idx > json.len() {
-            return Err(parser.error(crate::error::ErrorCode::EofWhileParsing));
-        }
-        let root = vis.root;
-        drop(vis);
-        drop(parser);
+        let (idx, root) = {
+            let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len) };
+            let slice = PaddedSliceRead::new(buf_slice, json);
+            let mut parser = Parser::new(slice).with_config(cfg);
+            let mut vis = DocumentVisitor::new(json.len(), smut);
+            parser.parse_dom(&mut vis, None)?;
+            let idx = parser.read.index();
+            if idx > json.len() {
+                return Err(parser.error(crate::error::ErrorCode::EofWhileParsing));
+            }
+            (idx, vis.root)
+        };
 
         // NOTE: root node should is the first node
         *self = unsafe { root.as_ref().clone() };

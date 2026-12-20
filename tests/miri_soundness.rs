@@ -100,11 +100,24 @@ fn parse_with_padding_never_leaks_sentinel_bytes() {
 
 #[test]
 fn invalid_utf8_rejected_before_str_construction() {
-    assert!(from_slice::<Value>(b"\"\xff\"").is_err());
-    assert!(from_slice::<LazyValue>(b"\"\xff\"").is_err());
+    assert!(Deserializer::from_slice(b"\"\xff\"")
+        .deserialize::<Value>()
+        .is_err());
+    assert!(Deserializer::from_slice(b"\"\xff\"")
+        .deserialize::<LazyValue>()
+        .is_err());
+    #[cfg(not(feature = "utf8_lossy"))]
+    {
+        assert!(from_slice::<Value>(b"\"\xff\"").is_err());
+        assert!(from_slice::<LazyValue>(b"\"\xff\"").is_err());
+    }
+    #[cfg(feature = "utf8_lossy")]
+    {
+        assert_eq!(from_slice::<Value>(b"\"\xff\"").unwrap(), "\u{FFFD}");
+    }
 
     let mut tree = PointerTree::new();
-    tree.add_path(&["a"]);
+    tree.add_path(["a"]);
     assert!(get_many(b"{\"\xff\":1,\"a\":2}".as_slice(), &tree).is_err());
     assert!(get_by_schema(b"{\"\xff\":1,\"a\":2}".as_slice(), json!({"a": 0})).is_err());
 }
