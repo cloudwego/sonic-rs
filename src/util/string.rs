@@ -532,25 +532,48 @@ unsafe fn escape_unchecked(src: &mut *const u8, nb: &mut usize, dst: &mut *mut u
     }
 }
 
+/// Copy `nb` (`0 < nb < 32`) bytes from `src` into `dst` using bounded constant-size
+/// loads/stores so LLVM emits inline register moves instead of `callq memcpy@PLT` + `vzeroupper`,
+/// while strictly reading only `[src, src + nb)`.
 #[inline(always)]
-fn check_cross_page(ptr: *const u8, step: usize) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let page_size = 4096;
-        ((ptr as usize & (page_size - 1)) + step) > page_size
+unsafe fn copy_tail_inline(mut src: *const u8, mut dst: *mut u8, mut nb: usize) {
+    if nb >= 16 {
+        std::ptr::copy_nonoverlapping(src, dst, 16);
+        src = src.add(16);
+        dst = dst.add(16);
+        nb -= 16;
     }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        // not check page cross in fallback envs, always true
-        let (_, _) = (ptr, step);
-        true
+    if nb >= 8 {
+        std::ptr::copy_nonoverlapping(src, dst, 8);
+        src = src.add(8);
+        dst = dst.add(8);
+        nb -= 8;
+    }
+    if nb >= 4 {
+        std::ptr::copy_nonoverlapping(src, dst, 4);
+        src = src.add(4);
+        dst = dst.add(4);
+        nb -= 4;
+    }
+    if nb >= 2 {
+        std::ptr::copy_nonoverlapping(src, dst, 2);
+        src = src.add(2);
+        dst = dst.add(2);
+        nb -= 2;
+    }
+    if nb >= 1 {
+        *dst = *src;
     }
 }
 
 #[inline(always)]
 pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool) -> usize {
-    assert!(dst.len() >= value.len() * 6 + 32 + 3);
+    let required = value
+        .len()
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(32 + 3))
+        .expect("string length overflow");
+    assert!(dst.len() >= required);
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let mut v: u8x16;
@@ -595,7 +618,7 @@ pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool)
         }
         while nb >= LANES {
             v = load(sptr);
-            v.write_to_slice_unaligned_unchecked(std::slice::from_raw_parts_mut(dptr, LANES));
+            v.storeu(dptr);
             let mask = escaped_mask(v);
             if mask.all_zero() {
                 nb -= LANES;
@@ -612,22 +635,12 @@ pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool)
 
         let mut temp: [u8; LANES] = [0u8; LANES];
         while nb > 0 {
-            v = if check_cross_page(sptr, LANES) {
-                std::ptr::copy_nonoverlapping(sptr, temp[..].as_mut_ptr(), nb);
-                load(temp[..].as_ptr())
-            } else {
-                #[cfg(not(any(debug_assertions, feature = "sanitize")))]
-                {
-                    // disable memory sanitizer here
-                    load(sptr)
-                }
-                #[cfg(any(debug_assertions, feature = "sanitize"))]
-                {
-                    std::ptr::copy_nonoverlapping(sptr, temp[..].as_mut_ptr(), nb);
-                    load(temp[..].as_ptr())
-                }
-            };
-            v.write_to_slice_unaligned_unchecked(std::slice::from_raw_parts_mut(dptr, LANES));
+            // Copy remaining < LANES bytes into stack buffer via bounded constant-size
+            // loads/stores so we never read out-of-bounds past `value`'s allocation and
+            // avoid `memcpy@PLT` / `vzeroupper` overhead on short strings.
+            copy_tail_inline(sptr, temp[..].as_mut_ptr(), nb);
+            v = load(temp[..].as_ptr());
+            v.storeu(dptr);
 
             let mask = escaped_mask(v).clear_high_bits(LANES - nb);
             if mask.all_zero() {

@@ -4,7 +4,7 @@ use std::{
     fmt::Debug,
     num::NonZeroU8,
     ops::Deref,
-    slice::{from_raw_parts, from_raw_parts_mut},
+    slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
 };
 
@@ -969,9 +969,9 @@ where
                 return perr!(self, ControlCharacterWhileParsingString);
             }
 
-            // write the chunk to buf, we will set new_len later
-            let chunk = from_raw_parts_mut(buf.as_mut_ptr().add(buf.len()), StringBlock::LANES);
-            v.write_to_slice_unaligned_unchecked(chunk);
+            // write the chunk to spare capacity via raw pointer (avoids creating `&mut [u8]`
+            // over uninitialized Vec spare capacity)
+            v.storeu(buf.as_mut_ptr().add(buf.len()));
 
             if block.has_quote_first() {
                 let cnt = block.quote_index();
@@ -1522,7 +1522,13 @@ where
 
     #[inline(always)]
     pub fn skip_number(&mut self, first: u8) -> Result<&'de str> {
+        if !(first == b'-' || first.is_ascii_digit()) || self.read.index() == 0 {
+            return perr!(self, InvalidNumber);
+        }
         let start = self.read.index() - 1;
+        if self.read.at(start) != first {
+            return perr!(self, InvalidNumber);
+        }
         self.do_skip_number(first)?;
         let end = self.read.index();
         Ok(as_str(self.read.slice_unchecked(start, end)))
@@ -1861,6 +1867,7 @@ where
         strbuf: &mut Vec<u8>,
         remain: &mut usize,
         is_safe: bool,
+        validate_utf8: bool,
     ) -> Result<()> {
         // all path has parsed
         if *remain == 0 {
@@ -1883,10 +1890,10 @@ where
                 status = self.skip_one(true)?.1;
             }
             PointerTreeInner::Index(midxs) => {
-                self.get_many_index(midxs, strbuf, out, remain, is_safe)?
+                self.get_many_index(midxs, strbuf, out, remain, is_safe, validate_utf8)?
             }
             PointerTreeInner::Key(mkeys) => {
-                self.get_many_keys(mkeys, strbuf, out, remain, is_safe)?
+                self.get_many_keys(mkeys, strbuf, out, remain, is_safe, validate_utf8)?
             }
         };
 
@@ -1909,6 +1916,7 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        validate_utf8: bool,
     ) -> Result<()> {
         // `parse_str` only clears the buffer before copying an escaped key, so a
         // key parsed earlier (by the caller or an earlier sibling) can leave its
@@ -1937,10 +1945,17 @@ where
         }
 
         loop {
-            let key = self.parse_str(strbuf)?;
+            let key_hit = if validate_utf8 {
+                let raw_key = self.parse_string_raw(strbuf)?;
+                let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
+                mkeys.get(key)
+            } else {
+                let key = self.parse_str(strbuf)?;
+                mkeys.get(key.deref())
+            };
             self.parse_object_clo()?;
-            if let Some(val) = mkeys.get(key.deref()) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
+            if let Some(val) = key_hit {
+                self.get_many_rec(val, out, strbuf, remain, checked, validate_utf8)?;
                 if *remain == 0 {
                     break;
                 }
@@ -2002,6 +2017,7 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        validate_utf8: bool,
     ) -> Result<()> {
         match self.skip_space() {
             Some(b'[') => {}
@@ -2019,7 +2035,7 @@ where
 
         loop {
             if let Some(val) = midx.get(&index) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
+                self.get_many_rec(val, out, strbuf, remain, checked, validate_utf8)?;
                 visited += 1;
                 if *remain == 0 {
                     break;
@@ -2075,13 +2091,21 @@ where
         &mut self,
         tree: &PointerTree,
         is_safe: bool,
+        validate_utf8: bool,
     ) -> Result<Vec<Option<LazyValue<'de>>>> {
         let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
         let mut remain = tree.size();
         let mut out: Vec<Option<LazyValue<'de>>> = Vec::with_capacity(tree.size());
         out.resize(tree.size(), Option::default());
         let cur = &tree.root;
-        self.get_many_rec(cur, &mut out, &mut strbuf, &mut remain, is_safe)?;
+        self.get_many_rec(
+            cur,
+            &mut out,
+            &mut strbuf,
+            &mut remain,
+            is_safe,
+            validate_utf8,
+        )?;
         Ok(out)
     }
 
@@ -2112,11 +2136,11 @@ where
             },
             b'"' => {
                 let mut scratch = Vec::new();
-                match self.parse_str(&mut scratch) {
-                    Ok(s) if std::str::from_utf8(s.as_bytes()).is_ok() => {
-                        de::Error::invalid_type(Unexpected::Str(&s), exp)
-                    }
-                    Ok(s) => de::Error::invalid_type(Unexpected::Bytes(s.as_bytes()), exp),
+                match self.parse_string_raw(&mut scratch) {
+                    Ok(s) => match std::str::from_utf8(s.as_ref()) {
+                        Ok(valid) => de::Error::invalid_type(Unexpected::Str(valid), exp),
+                        Err(_) => de::Error::invalid_type(Unexpected::Bytes(s.as_ref()), exp),
+                    },
                     Err(err) => return err,
                 }
             }
@@ -2147,6 +2171,14 @@ where
     R: Reader<'de>,
 {
     pub fn get_by_schema(&mut self, schema: &mut crate::Value) -> Result<()> {
+        self.get_by_schema_with_utf8(schema, true)
+    }
+
+    pub(crate) fn get_by_schema_with_utf8(
+        &mut self,
+        schema: &mut crate::Value,
+        validate_utf8: bool,
+    ) -> Result<()> {
         if !schema.is_object() {
             return perr!(
                 self,
@@ -2155,10 +2187,15 @@ where
         }
 
         let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
-        self.get_by_schema_rec(schema, &mut strbuf)
+        self.get_by_schema_rec(schema, &mut strbuf, validate_utf8)
     }
 
-    fn get_by_schema_rec(&mut self, schema: &mut crate::Value, strbuf: &mut Vec<u8>) -> Result<()> {
+    fn get_by_schema_rec(
+        &mut self,
+        schema: &mut crate::Value,
+        strbuf: &mut Vec<u8>,
+        validate_utf8: bool,
+    ) -> Result<()> {
         let ch = self.skip_space_peek();
         if ch.is_none() {
             return perr!(self, EofWhileParsing);
@@ -2189,10 +2226,17 @@ where
                     }
 
                     loop {
-                        let key = self.parse_str(strbuf)?;
+                        let val_hit = if validate_utf8 {
+                            let raw_key = self.parse_string_raw(strbuf)?;
+                            let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
+                            key_values.get_mut(key)
+                        } else {
+                            let key = self.parse_str(strbuf)?;
+                            key_values.get_mut(key.deref())
+                        };
                         self.parse_object_clo()?;
-                        if let Some(val) = key_values.get_mut(key.deref()) {
-                            self.get_by_schema_rec(val, strbuf)?;
+                        if let Some(val) = val_hit {
+                            self.get_by_schema_rec(val, strbuf, validate_utf8)?;
                         } else {
                             self.skip_one(true)?;
                         }

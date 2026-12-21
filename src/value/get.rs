@@ -52,9 +52,9 @@ pub fn get_by_schema<'de, Input: JsonInput<'de>>(json: Input, mut schema: Value)
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    parser.get_by_schema(&mut schema)?;
+    parser.get_by_schema_with_utf8(&mut schema, json.need_utf8_valid())?;
 
-    // validate the utf-8 if slice
+    // validate only the consumed prefix (O(consumed), not O(total input))
     let index = parser.read.index();
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;

@@ -232,7 +232,7 @@ where
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    parser.get_many(tree, false)
+    parser.get_many(tree, false, false)
 }
 
 /// Gets a field from a `path`. And return it as a [`Result<LazyValue>`][crate::LazyValue].
@@ -404,13 +404,12 @@ where
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
     let (sub, status) = parser.get_from_with_iter(path, true)?;
-    let lv = LazyValue::new(json.from_subset(sub), status.into());
-
-    // validate the utf-8 if slice
+    // validate only the consumed prefix (O(consumed), not O(total input)) before `from_subset`
     let index = parser.read.index();
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;
     }
+    let lv = LazyValue::new(json.from_subset(sub), status.into());
     Ok(lv)
 }
 
@@ -457,9 +456,9 @@ where
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    let nodes = parser.get_many(tree, true)?;
+    let nodes = parser.get_many(tree, true, json.need_utf8_valid())?;
 
-    // validate the utf-8 if slice
+    // validate only the consumed prefix (O(consumed), not O(total input))
     let index = parser.read.index();
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;
