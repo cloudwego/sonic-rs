@@ -36,68 +36,6 @@ use crate::{
     JsonNumberTrait, JsonType, Number, RawNumber,
 };
 
-/// Inline memcpy for Value-sized (16-byte) chunks using AVX2 SIMD.
-/// Only compiled when AVX2 is available; non-AVX2 uses copy_nonoverlapping
-/// directly to preserve embedded pointer provenance (Miri compatibility).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-pub(super) unsafe fn inline_copy_values(
-    src: *const ManuallyDrop<Value>,
-    dst: *mut ManuallyDrop<Value>,
-    count: usize,
-) {
-    use core::arch::x86_64::*;
-    let mut s = src as *const u8;
-    let mut d = dst as *mut u8;
-    let blocks = count / 8;
-    for _ in 0..blocks {
-        let v0 = _mm256_loadu_si256(s as *const __m256i);
-        let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
-        let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
-        let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
-        _mm256_storeu_si256(d as *mut __m256i, v0);
-        _mm256_storeu_si256(d.add(32) as *mut __m256i, v1);
-        _mm256_storeu_si256(d.add(64) as *mut __m256i, v2);
-        _mm256_storeu_si256(d.add(96) as *mut __m256i, v3);
-        s = s.add(128);
-        d = d.add(128);
-    }
-    let rem = count & 7;
-    match rem >> 1 {
-        3 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            _mm256_storeu_si256(
-                d.add(32) as *mut __m256i,
-                _mm256_loadu_si256(s.add(32) as *const __m256i),
-            );
-            _mm256_storeu_si256(
-                d.add(64) as *mut __m256i,
-                _mm256_loadu_si256(s.add(64) as *const __m256i),
-            );
-            s = s.add(96);
-            d = d.add(96);
-        }
-        2 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            _mm256_storeu_si256(
-                d.add(32) as *mut __m256i,
-                _mm256_loadu_si256(s.add(32) as *const __m256i),
-            );
-            s = s.add(64);
-            d = d.add(64);
-        }
-        1 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            s = s.add(32);
-            d = d.add(32);
-        }
-        _ => {}
-    }
-    if rem & 1 != 0 {
-        _mm_storeu_si128(d as *mut __m128i, _mm_loadu_si128(s as *const __m128i));
-    }
-}
-
 /// Represents any valid JSON value.
 ///
 /// `Value` can be parsed from a JSON and from any type that implements `serde::Serialize`.
@@ -1630,8 +1568,7 @@ impl<'a> DocumentVisitor<'a> {
         self.root = unsafe { NonNull::new_unchecked(dst) };
     }
 
-    /// Push a node. Production: pointer advancement (avoids STLF stalls).
-    /// Miri: Vec::push (preserves provenance).
+    /// Push a node via the unified, Miri-verified `NodeBuf` pointer path.
     #[inline(always)]
     fn push_node(&mut self, node: Value) -> bool {
         self.push_raw(ManuallyDrop::new(node))
