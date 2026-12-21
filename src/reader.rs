@@ -1,11 +1,11 @@
 use std::{marker::PhantomData, pin::Pin, ptr::NonNull};
 
+use bytes::Bytes;
 use faststr::FastStr;
 
 use crate::{
     error::ErrorCode,
-    input::JsonSlice,
-    parser::as_str,
+    input::{JsonSlice, ReadInput},
     util::{private::Sealed, utf8::from_utf8},
     Error, JsonInput, Result,
 };
@@ -95,21 +95,51 @@ pub trait Reader<'de>: Sealed {
 }
 
 enum PinnedInput<'a> {
-    FastStr(Pin<Box<FastStr>>),
+    OwnedFastStr(Pin<Box<FastStr>>),
+    BorrowedFastStr(&'a FastStr),
+    BorrowedBytes(&'a Bytes),
     Slice(&'a [u8]),
 }
 
 impl<'a> PinnedInput<'a> {
-    unsafe fn as_ptr(&self) -> NonNull<[u8]> {
+    #[inline(always)]
+    fn as_slice(&self) -> &'a [u8] {
         match self {
-            Self::FastStr(f) => f.as_bytes().into(),
-            Self::Slice(slice) => (*slice).into(),
+            Self::BorrowedFastStr(f) => (*f).as_bytes(),
+            Self::BorrowedBytes(b) => (*b).as_ref(),
+            Self::Slice(slice) => slice,
+            Self::OwnedFastStr(f) => {
+                // SAFETY: OwnedFastStr is pinned in a heap Box; only used by internal
+                // iterators that convert borrowed outputs to owned before returning.
+                let ptr: NonNull<[u8]> = f.as_bytes().into();
+                unsafe { ptr.as_ref() }
+            }
         }
+    }
+
+    fn is_owned_faststr(&self) -> bool {
+        matches!(self, Self::OwnedFastStr(_))
     }
 
     fn slice_ref(&self, subset: &'a [u8]) -> JsonSlice<'a> {
         match self {
-            Self::FastStr(f) => JsonSlice::FastStr(f.slice_ref(as_str(subset))),
+            Self::BorrowedFastStr(f) => match std::str::from_utf8(subset) {
+                Ok(s) => JsonSlice::FastStr(f.slice_ref(s)),
+                Err(_) => JsonSlice::Raw(subset),
+            },
+            Self::OwnedFastStr(f) => match std::str::from_utf8(subset) {
+                Ok(s) => JsonSlice::FastStr(f.slice_ref(s)),
+                Err(_) => JsonSlice::Raw(subset),
+            },
+            Self::BorrowedBytes(b) => {
+                if from_utf8(subset).is_ok() {
+                    JsonSlice::FastStr(unsafe {
+                        FastStr::from_bytes_unchecked(b.slice_ref(subset))
+                    })
+                } else {
+                    JsonSlice::Raw(subset)
+                }
+            }
             Self::Slice(_) => JsonSlice::Raw(subset),
         }
     }
@@ -119,7 +149,17 @@ impl<'a> From<JsonSlice<'a>> for PinnedInput<'a> {
     fn from(input: JsonSlice<'a>) -> Self {
         match input {
             JsonSlice::Raw(slice) => Self::Slice(slice),
-            JsonSlice::FastStr(f) => Self::FastStr(Pin::new(Box::new(f))),
+            JsonSlice::FastStr(f) => Self::OwnedFastStr(Pin::new(Box::new(f))),
+        }
+    }
+}
+
+impl<'a> From<ReadInput<'a>> for PinnedInput<'a> {
+    fn from(input: ReadInput<'a>) -> Self {
+        match input {
+            ReadInput::Slice(slice) => Self::Slice(slice),
+            ReadInput::FastStr(f) => Self::BorrowedFastStr(f),
+            ReadInput::Bytes(b) => Self::BorrowedBytes(b),
         }
     }
 }
@@ -160,25 +200,27 @@ impl<'a> Read<'a> {
     /// Make a `Read` from string/bytes-like JSON input.
     pub fn from<I: JsonInput<'a>>(input: I) -> Self {
         let need = input.need_utf8_valid();
-        Self::new_in(input.to_json_slice(), need)
+        Self::from_with_utf8(input, need)
+    }
+
+    pub(crate) fn from_with_utf8<I: JsonInput<'a>>(input: I, validate_utf8: bool) -> Self {
+        Self::from_pinned(input.to_read_input().into(), validate_utf8)
     }
 
     pub(crate) fn new(slice: &'a [u8], validate_utf8: bool) -> Self {
-        Self::new_in(slice.to_json_slice(), validate_utf8)
+        Self::from_pinned(PinnedInput::Slice(slice), validate_utf8)
     }
 
     pub(crate) fn new_in(input: JsonSlice<'a>, validate_utf8: bool) -> Self {
-        let input: PinnedInput<'a> = input.into();
-        // #safety: we pinned the input json
-        let slice: NonNull<[u8]> = unsafe { input.as_ptr() };
+        Self::from_pinned(input.into(), validate_utf8)
+    }
+
+    fn from_pinned(input: PinnedInput<'a>, validate_utf8: bool) -> Self {
+        let slice = input.as_slice();
 
         // validate the utf-8 at first for slice
         let next_invalid_utf8 = validate_utf8
-            .then(|| {
-                from_utf8(unsafe { slice.as_ref() })
-                    .err()
-                    .map(|e| e.offset())
-            })
+            .then(|| from_utf8(slice).err().map(|e| e.offset()))
             .flatten()
             .unwrap_or(usize::MAX);
 
@@ -189,9 +231,13 @@ impl<'a> Read<'a> {
         }
     }
 
+    pub(crate) fn is_owned_faststr(&self) -> bool {
+        self.input.is_owned_faststr()
+    }
+
     #[inline(always)]
     fn slice(&self) -> &'a [u8] {
-        unsafe { self.input.as_ptr().as_ref() }
+        self.input.as_slice()
     }
 }
 
