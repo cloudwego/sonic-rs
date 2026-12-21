@@ -1,7 +1,26 @@
 use bytes::Bytes;
 use faststr::FastStr;
 
-use crate::{parser::as_str, util::private::Sealed};
+use crate::{
+    parser::as_str,
+    util::{private::Sealed, utf8::from_utf8},
+};
+
+#[inline]
+fn is_subslice_of(parent: &[u8], sub: &[u8]) -> bool {
+    let p_start = parent.as_ptr() as usize;
+    let p_end = p_start + parent.len();
+    let s_start = sub.as_ptr() as usize;
+    let s_end = s_start + sub.len();
+    s_start >= p_start && s_end <= p_end
+}
+
+#[doc(hidden)]
+pub enum ReadInput<'de> {
+    Slice(&'de [u8]),
+    FastStr(&'de FastStr),
+    Bytes(&'de Bytes),
+}
 
 /// JsonSlice is a wrapper for different json input.
 #[doc(hidden)]
@@ -36,6 +55,7 @@ impl<'de> From<FastStr> for JsonSlice<'de> {
 
 impl<'de> From<Bytes> for JsonSlice<'de> {
     fn from(value: Bytes) -> Self {
+        from_utf8(&value).expect("JsonSlice::from(Bytes) requires valid UTF-8");
         JsonSlice::FastStr(unsafe { FastStr::from_bytes_unchecked(value) })
     }
 }
@@ -80,6 +100,10 @@ pub trait JsonInput<'de>: Sealed {
     #[allow(clippy::wrong_self_convention)]
     fn from_subset(&self, sub: &'de [u8]) -> JsonSlice<'de>;
     fn to_u8_slice(&self) -> &'de [u8];
+    #[doc(hidden)]
+    fn to_read_input(&self) -> ReadInput<'de> {
+        ReadInput::Slice(self.to_u8_slice())
+    }
 }
 
 impl<'de> JsonInput<'de> for &'de [u8] {
@@ -123,17 +147,29 @@ impl<'de> JsonInput<'de> for &'de Bytes {
     }
 
     fn to_json_slice(&self) -> JsonSlice<'de> {
-        let bytes = self.as_ref();
-        let newed = self.slice_ref(bytes);
-        JsonSlice::FastStr(unsafe { FastStr::from_bytes_unchecked(newed) })
+        let bytes: &'de [u8] = (*self).as_ref();
+        if from_utf8(bytes).is_ok() {
+            let newed = self.slice_ref(bytes);
+            JsonSlice::FastStr(unsafe { FastStr::from_bytes_unchecked(newed) })
+        } else {
+            JsonSlice::Raw(bytes)
+        }
     }
 
     fn from_subset(&self, sub: &'de [u8]) -> JsonSlice<'de> {
-        self.slice_ref(sub).into()
+        if is_subslice_of(self.as_ref(), sub) && from_utf8(sub).is_ok() {
+            JsonSlice::FastStr(unsafe { FastStr::from_bytes_unchecked(self.slice_ref(sub)) })
+        } else {
+            JsonSlice::Raw(sub)
+        }
     }
 
     fn to_u8_slice(&self) -> &'de [u8] {
         (*self).as_ref()
+    }
+
+    fn to_read_input(&self) -> ReadInput<'de> {
+        ReadInput::Bytes(self)
     }
 }
 
@@ -147,11 +183,20 @@ impl<'de> JsonInput<'de> for &'de FastStr {
     }
 
     fn from_subset(&self, sub: &'de [u8]) -> JsonSlice<'de> {
-        self.slice_ref(as_str(sub)).into()
+        if is_subslice_of(self.as_bytes(), sub) {
+            if let Ok(s) = std::str::from_utf8(sub) {
+                return JsonSlice::FastStr(self.slice_ref(s));
+            }
+        }
+        JsonSlice::Raw(sub)
     }
 
     fn to_u8_slice(&self) -> &'de [u8] {
         (*self).as_ref()
+    }
+
+    fn to_read_input(&self) -> ReadInput<'de> {
+        ReadInput::FastStr(self)
     }
 }
 
