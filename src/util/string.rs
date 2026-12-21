@@ -532,6 +532,7 @@ unsafe fn escape_unchecked(src: &mut *const u8, nb: &mut usize, dst: &mut *mut u
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn check_cross_page(ptr: *const u8, step: usize) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -550,7 +551,12 @@ fn check_cross_page(ptr: *const u8, step: usize) -> bool {
 
 #[inline(always)]
 pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool) -> usize {
-    assert!(dst.len() >= value.len() * 6 + 32 + 3);
+    let required = value
+        .len()
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(32 + 3))
+        .expect("string length overflow");
+    assert!(dst.len() >= required);
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let mut v: u8x16;
@@ -595,7 +601,7 @@ pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool)
         }
         while nb >= LANES {
             v = load(sptr);
-            v.write_to_slice_unaligned_unchecked(std::slice::from_raw_parts_mut(dptr, LANES));
+            v.storeu(dptr);
             let mask = escaped_mask(v);
             if mask.all_zero() {
                 nb -= LANES;
@@ -612,22 +618,11 @@ pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool)
 
         let mut temp: [u8; LANES] = [0u8; LANES];
         while nb > 0 {
-            v = if check_cross_page(sptr, LANES) {
-                std::ptr::copy_nonoverlapping(sptr, temp[..].as_mut_ptr(), nb);
-                load(temp[..].as_ptr())
-            } else {
-                #[cfg(not(any(debug_assertions, feature = "sanitize")))]
-                {
-                    // disable memory sanitizer here
-                    load(sptr)
-                }
-                #[cfg(any(debug_assertions, feature = "sanitize"))]
-                {
-                    std::ptr::copy_nonoverlapping(sptr, temp[..].as_mut_ptr(), nb);
-                    load(temp[..].as_ptr())
-                }
-            };
-            v.write_to_slice_unaligned_unchecked(std::slice::from_raw_parts_mut(dptr, LANES));
+            // Copy remaining < LANES bytes into stack buffer so we never read out-of-bounds
+            // past `value`'s allocation (eliminates Release SIMD OOB read UB).
+            std::ptr::copy_nonoverlapping(sptr, temp[..].as_mut_ptr(), nb);
+            v = load(temp[..].as_ptr());
+            v.storeu(dptr);
 
             let mask = escaped_mask(v).clear_high_bits(LANES - nb);
             if mask.all_zero() {
