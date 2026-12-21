@@ -2,7 +2,6 @@
 use std::{iter::FusedIterator, marker::PhantomData, slice};
 
 use faststr::FastStr;
-use ref_cast::RefCast;
 
 use super::{
     node::{ValueMut, ValueRefInner},
@@ -40,9 +39,37 @@ use crate::{serde::tri, util::reborrow::DormantMutRef, value::node::Value};
 /// ```
 /// If you care about that, recommend to use `HashMap` or `BTreeMap` instead. The parse performance
 /// is slower than `Object`.
-#[derive(Debug, Clone, RefCast)]
+///
+/// Converting an arbitrary [`Value`] to `&Object` must go through
+/// [`crate::JsonContainerTrait::as_object`] (not `ref_cast::RefCast`):
+/// ```compile_fail,E0599
+/// use ref_cast::RefCast;
+/// use sonic_rs::{from_str, Object, Value};
+///
+/// let v: Value = from_str("\"not an object\"").unwrap();
+/// let _ = Object::ref_cast(&v);
+/// ```
+#[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct Object(pub(crate) Value);
+
+impl Object {
+    /// # Safety
+    /// Caller must ensure `v.is_object()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_ref(v: &Value) -> &Self {
+        debug_assert!(v.is_object());
+        &*(v as *const Value as *const Self)
+    }
+
+    /// # Safety
+    /// Caller must ensure `v.is_object()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_mut(v: &mut Value) -> &mut Self {
+        debug_assert!(v.is_object());
+        &mut *(v as *mut Value as *mut Self)
+    }
+}
 
 impl Default for Object {
     fn default() -> Self {
