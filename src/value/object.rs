@@ -1,5 +1,5 @@
 //! Represents a parsed JSON object.
-use std::{iter::FusedIterator, marker::PhantomData, slice};
+use std::{iter::FusedIterator, marker::PhantomData, ptr::NonNull, slice};
 
 use faststr::FastStr;
 use ref_cast::RefCast;
@@ -476,7 +476,9 @@ impl Object {
 
 /// A view into a single occupied location in a `Object`.
 pub struct OccupiedEntry<'a> {
-    handle: &'a mut Value,
+    // Raw pointer (not `&'a mut Value`) so `remove(self)` does not carry a
+    // function-entry Stacked/Tree Borrows protector conflicting with `dormant_obj.reborrow()`.
+    handle: NonNull<Value>,
     key: &'a str,
     dormant_obj: DormantMutRef<'a, Object>,
     _marker: PhantomData<&'a mut Pair>,
@@ -502,7 +504,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn get(&self) -> &Value {
-        self.handle
+        unsafe { self.handle.as_ref() }
     }
 
     /// Gets a mutable reference to the value in the entry.
@@ -525,7 +527,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn get_mut(&mut self) -> &mut Value {
-        self.handle
+        unsafe { self.handle.as_mut() }
     }
 
     /// Converts the entry into a mutable reference to its value.
@@ -548,7 +550,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn into_mut(self) -> &'a mut Value {
-        self.handle
+        unsafe { &mut *self.handle.as_ptr() }
     }
 
     /// Sets the value of the entry, and returns the entry's old value.
@@ -569,9 +571,8 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn insert<T: Into<Value>>(&mut self, val: T) -> Value {
-        let old = self.handle.take();
-        *self.handle = val.into();
-        old
+        let new_val = val.into();
+        std::mem::replace(self.get_mut(), new_val)
     }
 
     /// Takes the value out of the entry, and returns it.
@@ -608,7 +609,7 @@ impl<'a> OccupiedEntry<'a> {
         dormant_obj: DormantMutRef<'a, Object>,
     ) -> Self {
         Self {
-            handle,
+            handle: NonNull::from(handle),
             key,
             dormant_obj,
             _marker: PhantomData,
@@ -741,8 +742,8 @@ impl<'a> Entry<'a> {
     #[inline]
     pub fn and_modify<F: FnOnce(&mut Value)>(self, f: F) -> Self {
         match self {
-            Entry::Occupied(entry) => {
-                f(entry.handle);
+            Entry::Occupied(mut entry) => {
+                f(entry.get_mut());
                 Entry::Occupied(entry)
             }
             Entry::Vacant(entry) => Entry::Vacant(entry),
