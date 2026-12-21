@@ -434,17 +434,15 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                 self.parser.read.eat(n);
             }
         } else {
-            let shared = unsafe {
-                if self.shared.is_none() {
-                    self.shared = Some(Arc::new(Shared::default()));
-                }
-                let shared = self.shared.as_mut().unwrap();
-                let ptr = Arc::as_ptr(shared);
-                // Expose Arc allocation provenance for pack_shared's
-                // Arc::increment_strong_count (needs access via with_exposed_provenance).
-                ptr.expose_provenance();
-                &mut *(ptr as *mut _)
-            };
+            // Reuse `self.shared` only while uniquely owned (`strong_count == 1`).
+            // Once any previously returned `Value` shares the arena, allocate a fresh
+            // `Shared` so `&mut Shared` never aliases an existing `Arc<Shared>`.
+            if self.shared.as_mut().and_then(Arc::get_mut).is_none() {
+                self.shared = Some(Arc::new(Shared::default()));
+            }
+            let shared_arc = self.shared.as_mut().unwrap();
+            Arc::as_ptr(shared_arc).expose_provenance();
+            let shared = Arc::get_mut(shared_arc).unwrap();
             // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
             // copy
             val.parse_without_padding(shared, &mut self.scratch, &mut self.parser)?
