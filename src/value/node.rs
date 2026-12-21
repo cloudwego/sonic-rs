@@ -14,7 +14,6 @@ use std::{
 #[cfg(not(feature = "sort_keys"))]
 use ahash::AHashMap;
 use faststr::FastStr;
-use ref_cast::RefCast;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq};
 
 use super::{
@@ -938,7 +937,7 @@ impl JsonContainerTrait for Value {
     #[inline]
     fn as_array(&self) -> Option<&Self::ArrayType> {
         if self.is_array() {
-            Some(Self::ArrayType::ref_cast(self))
+            Some(unsafe { Self::ArrayType::from_value_ref(self) })
         } else {
             None
         }
@@ -947,7 +946,7 @@ impl JsonContainerTrait for Value {
     #[inline]
     fn as_object(&self) -> Option<&Self::ObjectType> {
         if self.is_object() {
-            Some(Self::ObjectType::ref_cast(self))
+            Some(unsafe { Self::ObjectType::from_value_ref(self) })
         } else {
             None
         }
@@ -963,7 +962,7 @@ impl JsonValueMutTrait for Value {
     fn as_object_mut(&mut self) -> Option<&mut Self::ObjectType> {
         if self.is_object() {
             self.to_mut();
-            Some(Self::ObjectType::ref_cast_mut(self))
+            Some(unsafe { Self::ObjectType::from_value_mut(self) })
         } else {
             None
         }
@@ -973,7 +972,7 @@ impl JsonValueMutTrait for Value {
     fn as_array_mut(&mut self) -> Option<&mut Self::ArrayType> {
         if self.is_array() {
             self.to_mut();
-            Some(Self::ArrayType::ref_cast_mut(self))
+            Some(unsafe { Self::ArrayType::from_value_mut(self) })
         } else {
             None
         }
