@@ -4,7 +4,7 @@ use std::{
     fmt::Debug,
     num::NonZeroU8,
     ops::Deref,
-    slice::{from_raw_parts, from_raw_parts_mut},
+    slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
 };
 
@@ -961,9 +961,9 @@ where
                 return perr!(self, ControlCharacterWhileParsingString);
             }
 
-            // write the chunk to buf, we will set new_len later
-            let chunk = from_raw_parts_mut(buf.as_mut_ptr().add(buf.len()), StringBlock::LANES);
-            v.write_to_slice_unaligned_unchecked(chunk);
+            // write the chunk to spare capacity via raw pointer (avoids creating `&mut [u8]`
+            // over uninitialized Vec spare capacity)
+            v.storeu(buf.as_mut_ptr().add(buf.len()));
 
             if block.has_quote_first() {
                 let cnt = block.quote_index();
@@ -1514,7 +1514,13 @@ where
 
     #[inline(always)]
     pub fn skip_number(&mut self, first: u8) -> Result<&'de str> {
+        if !(first == b'-' || first.is_ascii_digit()) || self.read.index() == 0 {
+            return perr!(self, InvalidNumber);
+        }
         let start = self.read.index() - 1;
+        if self.read.at(start) != first {
+            return perr!(self, InvalidNumber);
+        }
         self.do_skip_number(first)?;
         let end = self.read.index();
         Ok(as_str(self.read.slice_unchecked(start, end)))

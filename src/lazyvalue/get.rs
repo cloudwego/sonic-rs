@@ -177,7 +177,7 @@ where
     Path::Item: Index,
 {
     let slice = json.to_u8_slice();
-    let reader = Read::new(slice, false);
+    let reader = Read::new(slice, json.need_utf8_valid());
     let mut parser = Parser::new(reader);
     let (sub, status) = parser.get_from_with_iter(path, false)?;
     Ok(LazyValue::new(json.from_subset(sub), status.into()))
@@ -230,7 +230,7 @@ where
     Input: JsonInput<'de>,
 {
     let slice = json.to_u8_slice();
-    let reader = Read::new(slice, false);
+    let reader = Read::new(slice, json.need_utf8_valid());
     let mut parser = Parser::new(reader);
     parser.get_many(tree, false)
 }
@@ -401,7 +401,7 @@ where
     Path::Item: Index,
 {
     let slice = json.to_u8_slice();
-    let reader = Read::new(slice, false);
+    let reader = Read::new(slice, json.need_utf8_valid());
     let mut parser = Parser::new(reader);
     let (sub, status) = parser.get_from_with_iter(path, true)?;
     let lv = LazyValue::new(json.from_subset(sub), status.into());
@@ -455,7 +455,7 @@ where
     Input: JsonInput<'de>,
 {
     let slice = json.to_u8_slice();
-    let reader = Read::new(slice, false);
+    let reader = Read::new(slice, json.need_utf8_valid());
     let mut parser = Parser::new(reader);
     let nodes = parser.get_many(tree, true)?;
 

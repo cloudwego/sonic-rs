@@ -50,7 +50,7 @@ use crate::{
 /// ```
 pub fn get_by_schema<'de, Input: JsonInput<'de>>(json: Input, mut schema: Value) -> Result<Value> {
     let slice = json.to_u8_slice();
-    let reader = Read::new(slice, false);
+    let reader = Read::new(slice, json.need_utf8_valid());
     let mut parser = Parser::new(reader);
     parser.get_by_schema(&mut schema)?;
 

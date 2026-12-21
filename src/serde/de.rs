@@ -372,10 +372,15 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         let (raw, status) = self.parser.skip_one(true)?;
+        if self.parser.read.next_invalid_utf8() < self.parser.read.index() {
+            self.parser.read.check_utf8_final()?;
+        }
+        let s = as_str(raw);
+        let _guard = crate::lazyvalue::de::TrustedSliceGuard::enter(s);
         if status == ParseStatus::HasEscaped {
-            visitor.visit_str(as_str(raw))
+            visitor.visit_str(s)
         } else {
-            visitor.visit_borrowed_str(as_str(raw))
+            visitor.visit_borrowed_str(s)
         }
     }
 
@@ -430,8 +435,30 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                     self.parser.read.check_invalid_utf8();
                 }
             } else {
-                let n = val.parse_with_padding(json, cfg)?;
-                self.parser.read.eat(n);
+                let invalid_pos = self.parser.read.next_invalid_utf8();
+                if invalid_pos != usize::MAX {
+                    // Only feed the valid UTF-8 prefix into `parse_with_padding` so
+                    // `from_utf8_unchecked` inside string parsing NEVER observes invalid
+                    // UTF-8 bytes before returning an error.
+                    let valid_prefix = &json[..invalid_pos.min(json.len())];
+                    match val.parse_with_padding(valid_prefix, cfg) {
+                        Ok(n) => {
+                            if n > valid_prefix.len() {
+                                self.parser.read.check_utf8_final()?;
+                            }
+                            self.parser.read.eat(n);
+                        }
+                        Err(err) => {
+                            if err.is_eof() || err.offset() >= valid_prefix.len() {
+                                self.parser.read.check_utf8_final()?;
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let n = val.parse_with_padding(json, cfg)?;
+                    self.parser.read.eat(n);
+                }
             }
         } else {
             let shared = unsafe {
