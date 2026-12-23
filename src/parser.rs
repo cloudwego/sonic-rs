@@ -1898,9 +1898,11 @@ where
             slice = self.read.slice_unchecked(start, self.read.index());
             let lv = LazyValue::new(slice.into(), status.into());
             for p in &node.order {
+                if out[*p].is_none() {
+                    *remain -= 1;
+                }
                 out[*p] = Some(lv.clone());
             }
-            *remain -= node.order.len();
         }
         Ok(())
     }
