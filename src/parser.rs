@@ -1832,11 +1832,23 @@ where
     where
         P::Item: Index,
     {
-        // temp buf reused when parsing each escaped key
-        let mut temp_buf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        // Unescaped keys borrow the input and do not need a scratch allocation.
+        self.get_from_with_scratch(path, checked, &mut Vec::new())
+    }
+
+    pub(crate) fn get_from_with_scratch<P: IntoIterator>(
+        &mut self,
+        path: P,
+        checked: bool,
+        temp_buf: &mut Vec<u8>,
+    ) -> Result<(&'de [u8], ParseStatus)>
+    where
+        P::Item: Index,
+    {
+        temp_buf.clear();
         for jp in path.into_iter() {
             if let Some(key) = jp.as_key() {
-                self.get_from_object(key, &mut temp_buf, checked)
+                self.get_from_object(key, temp_buf, checked)
             } else if let Some(index) = jp.as_index() {
                 self.get_from_array(index, checked)
             } else {
@@ -1849,7 +1861,7 @@ where
     fn get_many_rec(
         &mut self,
         node: &PointerTreeNode,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         strbuf: &mut Vec<u8>,
         remain: &mut usize,
         is_safe: bool,
@@ -1898,7 +1910,7 @@ where
         &mut self,
         mkeys: &MultiKey,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
     ) -> Result<()> {
@@ -1991,7 +2003,7 @@ where
         &mut self,
         midx: &MultiIndex,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
     ) -> Result<()> {
@@ -2068,13 +2080,30 @@ where
         tree: &PointerTree,
         is_safe: bool,
     ) -> Result<Vec<Option<LazyValue<'de>>>> {
-        let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        let mut strbuf = Vec::new();
         let mut remain = tree.size();
         let mut out: Vec<Option<LazyValue<'de>>> = Vec::with_capacity(tree.size());
         out.resize(tree.size(), Option::default());
         let cur = &tree.root;
         self.get_many_rec(cur, &mut out, &mut strbuf, &mut remain, is_safe)?;
         Ok(out)
+    }
+
+    pub(crate) fn get_many_into(
+        &mut self,
+        tree: &PointerTree,
+        out: &mut [Option<LazyValue<'de>>],
+        strbuf: &mut Vec<u8>,
+    ) -> Result<()> {
+        if out.len() != tree.size() {
+            return Err(crate::error::make_error(
+                "Output slice length must match pointer tree size".into(),
+            ));
+        }
+        out.fill_with(|| None);
+        strbuf.clear();
+        let mut remain = tree.size();
+        self.get_many_rec(&tree.root, out, strbuf, &mut remain, true)
     }
 
     #[cold]

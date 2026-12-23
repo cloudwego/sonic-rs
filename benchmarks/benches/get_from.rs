@@ -2,7 +2,7 @@
 extern crate criterion;
 use std::io::Read;
 
-use criterion::{criterion_group, BatchSize, Criterion};
+use criterion::{BatchSize, Criterion, criterion_group};
 
 fn bench_get(c: &mut Criterion) {
     let core_ids = core_affinity::get_core_ids().unwrap();
@@ -50,5 +50,35 @@ fn bench_get(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_get);
+fn bench_get_many(c: &mut Criterion) {
+    let json = format!(
+        r#"{{"id":1,"value":42,"status":200,"latency":35,"ignored":"{}"}}"#,
+        "x".repeat(2048)
+    );
+    let mut tree = sonic_rs::PointerTree::new();
+    for key in ["value", "status", "latency"] {
+        tree.add_path([key]);
+    }
+
+    let mut group = c.benchmark_group("get_many");
+    group.bench_function("allocated_results", |b| {
+        b.iter(|| sonic_rs::get_many(std::hint::black_box(json.as_str()), &tree).unwrap())
+    });
+    let mut scratch = Vec::new();
+    let mut results = [None, None, None];
+    group.bench_function("reused_storage", |b| {
+        b.iter(|| {
+            sonic_rs::get_many_into(
+                std::hint::black_box(json.as_str()),
+                &tree,
+                &mut results,
+                &mut scratch,
+            )
+            .unwrap();
+            std::hint::black_box(&results);
+        })
+    });
+}
+
+criterion_group!(benches, bench_get, bench_get_many);
 criterion_main!(benches);

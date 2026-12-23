@@ -414,6 +414,35 @@ where
     Ok(lv)
 }
 
+/// Like [`get`], using caller-provided scratch storage for escaped keys.
+///
+/// The scratch buffer is cleared before lookup and can retain its capacity
+/// across calls. An empty buffer needs no allocation for unescaped keys.
+/// The returned value borrows the input, independently of the scratch buffer.
+pub fn get_with_scratch<'de, Input, Path: IntoIterator>(
+    json: Input,
+    path: Path,
+    scratch: &mut Vec<u8>,
+) -> Result<LazyValue<'de>>
+where
+    Input: JsonInput<'de>,
+    Path::Item: Index,
+{
+    let slice = json.to_u8_slice();
+    let reader = Read::new(slice, json.need_utf8_valid());
+    let mut parser = Parser::new(reader);
+    let (sub, status) = parser.get_from_with_scratch(path, true, scratch)?;
+    check_lookup_utf8(&parser)?;
+    Ok(LazyValue::new(json.from_subset(sub), status.into()))
+}
+
+fn check_lookup_utf8(parser: &Parser<Read<'_>>) -> Result<()> {
+    if parser.read.next_invalid_utf8() < parser.read.index() {
+        parser.read.check_utf8_final()?;
+    }
+    Ok(())
+}
+
 /// get_many returns multiple fields from the [`PointerTree`].
 ///
 /// The result is a `Result<Vec<Option<LazyValue>>>`. The order of the `Vec` is same as the order of
@@ -465,6 +494,49 @@ where
         from_utf8(&slice[..index])?;
     }
     Ok(nodes)
+}
+
+/// Extract multiple fields like [`get_many`] into caller-provided storage.
+///
+/// The output slice must contain exactly [`PointerTree::size`] entries.
+/// Its entries are reset before lookup and missing keys remain `None`.
+/// All entries are cleared if an error occurs. The scratch buffer retains its
+/// capacity across calls and is used only to decode escaped keys. The output
+/// values borrow the original input and do not borrow the scratch buffer.
+///
+/// # Examples
+///
+/// ```
+/// use sonic_rs::{get_many_into, LazyValue, PointerTree};
+///
+/// let mut tree = PointerTree::new();
+/// tree.add_path(["value"]);
+/// tree.add_path(["status"]);
+/// let mut scratch = Vec::new();
+/// let mut values: [Option<LazyValue<'_>>; 2] = [None, None];
+/// get_many_into(r#"{"value":7,"status":200}"#, &tree, &mut values, &mut scratch).unwrap();
+/// assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "7");
+/// assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "200");
+/// ```
+pub fn get_many_into<'de, Input>(
+    json: Input,
+    tree: &PointerTree,
+    out: &mut [Option<LazyValue<'de>>],
+    scratch: &mut Vec<u8>,
+) -> Result<()>
+where
+    Input: JsonInput<'de>,
+{
+    let slice = json.to_u8_slice();
+    let reader = Read::new(slice, json.need_utf8_valid());
+    let mut parser = Parser::new(reader);
+    let result = parser
+        .get_many_into(tree, out, scratch)
+        .and_then(|()| check_lookup_utf8(&parser));
+    if result.is_err() {
+        out.fill_with(|| None);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -665,6 +737,81 @@ mod test {
         let many = unsafe { get_many_unchecked(json, &tree).unwrap() };
         assert_eq!(many[0].as_ref().unwrap().as_raw_str(), "1");
         assert_eq!(many[1].as_ref().unwrap().as_raw_str(), "3");
+    }
+
+    #[test]
+    fn test_get_with_scratch() {
+        let mut scratch = Vec::new();
+        let value = get_with_scratch(r#"{"key":1}"#, ["key"], &mut scratch).unwrap();
+        assert_eq!(value.as_raw_str(), "1");
+        assert_eq!(scratch.capacity(), 0);
+
+        let escaped = r#"{"\u006bey":2}"#;
+        let value = get_with_scratch(escaped, ["key"], &mut scratch).unwrap();
+        assert_eq!(value.as_raw_str(), "2");
+        let capacity = scratch.capacity();
+        assert!(capacity > 0);
+        assert_eq!(
+            get_with_scratch(escaped, ["key"], &mut scratch)
+                .unwrap()
+                .as_raw_str(),
+            "2"
+        );
+        assert_eq!(scratch.capacity(), capacity);
+        assert!(get_with_scratch(b"{\"key\":\"\xff\"}".as_slice(), ["key"], &mut scratch).is_err());
+    }
+
+    #[test]
+    fn test_get_many_into() {
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer!["child", 0, "value"].iter());
+        tree.add_path(["key"]);
+        tree.add_path(["missing"]);
+        let mut scratch = Vec::new();
+        let mut out = [None, None, None];
+
+        let json = r#"{"child":[{"value":7}],"\u006bey":200}"#;
+        get_many_into(json, &tree, &mut out, &mut scratch).unwrap();
+        let expected = get_many(json, &tree).unwrap();
+        for (actual, expected) in out.iter().zip(expected.iter()) {
+            assert_eq!(
+                actual.as_ref().map(LazyValue::as_raw_str),
+                expected.as_ref().map(LazyValue::as_raw_str)
+            );
+        }
+        let capacity = scratch.capacity();
+        assert!(capacity > 0);
+        get_many_into(json, &tree, &mut out, &mut scratch).unwrap();
+        assert_eq!(scratch.capacity(), capacity);
+
+        get_many_into(r#"{"child":[{"value":8}]}"#, &tree, &mut out, &mut scratch).unwrap();
+        assert_eq!(out[0].as_ref().unwrap().as_raw_str(), "8");
+        assert!(out[1].is_none());
+        assert!(out[2].is_none());
+
+        assert!(get_many_into(r#"{"child":false}"#, &tree, &mut out, &mut scratch).is_err());
+        assert!(out.iter().all(Option::is_none));
+        assert!(get_many_into(json, &tree, &mut out[..2], &mut scratch).is_err());
+
+        let mut fresh_scratch = Vec::new();
+        get_many_into(
+            r#"{"child":[{"value":9}],"key":201}"#,
+            &tree,
+            &mut out,
+            &mut fresh_scratch,
+        )
+        .unwrap();
+        assert_eq!(fresh_scratch.capacity(), 0);
+        assert_eq!(out[0].as_ref().unwrap().as_raw_str(), "9");
+        assert_eq!(out[1].as_ref().unwrap().as_raw_str(), "201");
+        assert!(get_many_into(
+            b"{\"child\":[{\"value\":7}],\"key\":\"\xff\"}".as_slice(),
+            &tree,
+            &mut out,
+            &mut scratch
+        )
+        .is_err());
+        assert!(out.iter().all(Option::is_none));
     }
 
     #[test]
