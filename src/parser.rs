@@ -808,7 +808,15 @@ where
 
     #[inline(always)]
     pub fn parse_str<'own>(&mut self, buf: &'own mut Vec<u8>) -> Result<Reference<'de, 'own, str>> {
-        match self.parse_string_raw(buf) {
+        self.parse_str_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    fn parse_str_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<Reference<'de, 'own, str>> {
+        match self.parse_string_raw_with_capacity::<INITIAL_CAPACITY>(buf) {
             Ok(ParsedSlice::Copied(buf)) => {
                 if self.check_invalid_utf8(self.cfg.utf8_lossy)? {
                     // repr the invalid utf-8
@@ -1016,6 +1024,14 @@ where
         &mut self,
         buf: &'own mut Vec<u8>,
     ) -> Result<ParsedSlice<'de, 'own>> {
+        self.parse_string_raw_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    fn parse_string_raw_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<ParsedSlice<'de, 'own>> {
         // now reader is start after `"`, so we can directly skipstring
         let start = self.read.index();
         #[cfg(all(target_feature = "neon", target_arch = "aarch64"))]
@@ -1046,6 +1062,9 @@ where
 
                 // copy unescaped parts to buf
                 buf.clear();
+                if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                    buf.reserve(INITIAL_CAPACITY);
+                }
                 buf.extend_from_slice(&self.read.as_u8_slice()[start..self.read.index() - 1]);
 
                 return unsafe { self.parse_string_escaped(buf) };
@@ -1065,6 +1084,9 @@ where
                 }
                 b'\\' => {
                     buf.clear();
+                    if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                        buf.reserve(INITIAL_CAPACITY);
+                    }
                     buf.extend_from_slice(self.read.slice_unchecked(start, self.read.index()));
                     self.read.eat(1);
                     return unsafe { self.parse_string_escaped(buf) };
@@ -1724,7 +1746,7 @@ where
         }
 
         loop {
-            let key = self.parse_string_raw(temp_buf)?;
+            let key = self.parse_string_raw_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(temp_buf)?;
             self.parse_object_clo()?;
             if key.len() == target_key.len() && key.as_ref() == target_key.as_bytes() {
                 return Ok(());
@@ -1897,10 +1919,11 @@ where
         if !node.order.is_empty() {
             slice = self.read.slice_unchecked(start, self.read.index());
             let lv = LazyValue::new(slice.into(), status.into());
+            // Each path at this node is filled together, so one slot tells us if it is new.
+            if out[node.order[0]].is_none() {
+                *remain -= node.order.len();
+            }
             for p in &node.order {
-                if out[*p].is_none() {
-                    *remain -= 1;
-                }
                 out[*p] = Some(lv.clone());
             }
         }
@@ -1943,7 +1966,7 @@ where
         }
 
         loop {
-            let key = self.parse_str(strbuf)?;
+            let key = self.parse_str_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(strbuf)?;
             self.parse_object_clo()?;
             if let Some(val) = mkeys.get(key.deref()) {
                 self.get_many_rec(val, out, strbuf, remain, checked)?;

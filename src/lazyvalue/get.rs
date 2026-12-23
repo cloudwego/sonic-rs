@@ -750,7 +750,7 @@ mod test {
         let value = get_with_scratch(escaped, ["key"], &mut scratch).unwrap();
         assert_eq!(value.as_raw_str(), "2");
         let capacity = scratch.capacity();
-        assert!(capacity > 0);
+        assert!(capacity >= crate::parser::DEFAULT_KEY_BUF_CAPACITY);
         assert_eq!(
             get_with_scratch(escaped, ["key"], &mut scratch)
                 .unwrap()
@@ -780,7 +780,7 @@ mod test {
             );
         }
         let capacity = scratch.capacity();
-        assert!(capacity > 0);
+        assert!(capacity >= crate::parser::DEFAULT_KEY_BUF_CAPACITY);
         get_many_into(json, &tree, &mut out, &mut scratch).unwrap();
         assert_eq!(scratch.capacity(), capacity);
 
@@ -856,14 +856,20 @@ mod test {
     fn test_get_many_duplicate_key_does_not_consume_another_slot() {
         let mut tree = PointerTree::new();
         tree.add_path(["value"]);
+        tree.add_path(["value"]);
         tree.add_path(["status"]);
         let json = r#"{"value":1,"value":2,"status":200}"#;
 
         let many = get_many(json, &tree).unwrap();
-        assert_eq!(many[1].as_ref().unwrap().as_raw_str(), "200");
-
-        let mut out = [None, None];
+        let unchecked = unsafe { get_many_unchecked(json, &tree).unwrap() };
+        let mut out = [None, None, None];
         get_many_into(json, &tree, &mut out, &mut Vec::new()).unwrap();
-        assert_eq!(out[1].as_ref().unwrap().as_raw_str(), "200");
+        for values in [&many[..], &unchecked[..], &out[..]] {
+            assert_eq!(
+                values[0].as_ref().unwrap().as_raw_str(),
+                values[1].as_ref().unwrap().as_raw_str()
+            );
+            assert_eq!(values[2].as_ref().unwrap().as_raw_str(), "200");
+        }
     }
 }
