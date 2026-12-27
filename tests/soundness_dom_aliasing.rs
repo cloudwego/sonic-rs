@@ -77,3 +77,41 @@ fn entry_preserves_send_and_sync() {
     assert_send_sync::<OccupiedEntry<'static>>();
     assert_send_sync::<Entry<'static>>();
 }
+
+#[test]
+fn stream_shared_arena_concurrent_read_and_drop_no_data_race() {
+    let mut input = String::new();
+    for i in 0..16 {
+        input.push_str(&format!(
+            r#"{{"id":{i},"msg":"hello_{i}","arr":[1,2,{i}]}} "#
+        ));
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Value)>();
+    let consumer = std::thread::spawn(move || {
+        let mut retained_child = None;
+        for (i, val) in rx {
+            assert_eq!(val["id"].as_u64(), Some(i as u64));
+            assert_eq!(val["msg"].as_str(), Some(format!("hello_{i}").as_str()));
+            assert_eq!(val["arr"][2].as_u64(), Some(i as u64));
+            if i == 1 {
+                // Clone a nested child so it outlives both its root and the Deserializer.
+                retained_child = Some(val["arr"].clone());
+            }
+            drop(val);
+        }
+        retained_child.unwrap()
+    });
+
+    {
+        let mut de = Deserializer::from_str(&input);
+        for i in 0..16 {
+            let v: Value = serde::Deserialize::deserialize(&mut de).unwrap();
+            tx.send((i, v)).unwrap();
+        }
+        // Drop Deserializer before joining so the cloned child outlives the Deserializer.
+    }
+    drop(tx);
+    let child = consumer.join().unwrap();
+    assert_eq!(child[2].as_u64(), Some(1));
+}

@@ -1,7 +1,7 @@
 //! Deserialize JSON data to a Rust data structure.
 
 // The code is cloned from [serde_json](https://github.com/serde-rs/json) and modified necessary parts.
-use std::{marker::PhantomData, sync::Arc};
+use std::marker::PhantomData;
 
 use serde::{
     de::{self, Expected, Unexpected},
@@ -18,7 +18,7 @@ use crate::{
     parser::{as_str, ParseStatus, ParsedSlice, Parser, Reference},
     reader::{Read, Reader},
     serde::hand_off,
-    value::{node::Value, shared::Shared},
+    value::{node::Value, shared::SharedArena},
     JsonInput,
 };
 
@@ -28,7 +28,7 @@ use crate::{
 pub struct Deserializer<R> {
     pub(crate) parser: Parser<R>,
     scratch: Vec<u8>,
-    shared: Option<Arc<Shared>>, // the shared allocator for `Value`
+    shared: Option<SharedArena>, // unique writer handle to the shared allocator for `Value`
 }
 
 // some functions only used for struct visitors.
@@ -452,22 +452,14 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                 }
             }
         } else {
-            // Reuse `self.shared` only while uniquely owned (`strong_count == 1`).
-            // Once any previously returned `Value` shares the arena, allocate a fresh
-            // `Shared` so `&mut Shared` never aliases an existing `Arc<Shared>`.
-            if self
-                .shared
-                .as_ref()
-                .is_none_or(|arc| Arc::strong_count(arc) != 1)
-            {
-                self.shared = Some(Arc::new(Shared::default()));
-            }
-            let shared_arc = self.shared.as_mut().unwrap();
-            Arc::as_ptr(shared_arc).expose_provenance();
-            let shared = Arc::get_mut(shared_arc).unwrap();
+            // Reuse a single `SharedArena` across nested/streamed `Value`s without ever forming
+            // `&mut Shared` while `Arc<Shared>` is shared (`strong_count > 1`). Reset in place
+            // when uniquely owned or rotate past the byte cap to bound long-stream memory.
+            let arena = self.shared.get_or_insert_with(SharedArena::new);
+            arena.prepare_for_next();
             // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
             // copy
-            val.parse_without_padding(shared, &mut self.scratch, &mut self.parser)?
+            val.parse_without_padding(arena, &mut self.scratch, &mut self.parser)?
         };
 
         hand_off::hand_off(val, visitor)

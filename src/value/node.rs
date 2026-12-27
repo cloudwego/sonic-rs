@@ -18,7 +18,7 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq};
 
 use super::{
     object::Pair,
-    shared::Shared,
+    shared::{Shared, SharedArena},
     tls_buffer::NodeBuf,
     value_trait::{JsonContainerTrait, JsonValueMutTrait},
     visitor::JsonVisitor,
@@ -1457,13 +1457,14 @@ impl Value {
             let s = smut.json_mut_slice();
             (s.as_mut_ptr(), s.len())
         };
-        // SAFETY: `smut.json` is not resized, moved, or dropped while `parser` lives,
+        // SAFETY: `shared.json` is not resized, moved, or dropped while `parser` lives,
         // and its heap buffer is a distinct allocation from `Shared` / `Bump`.
+        // `shared` is uniquely owned here, so `DocumentVisitor` has exclusive write access to `alloc`.
         let (idx, root) = {
             let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len) };
             let slice = PaddedSliceRead::new(buf_slice, json);
             let mut parser = Parser::new(slice).with_config(cfg);
-            let mut vis = DocumentVisitor::new(json.len(), smut);
+            let mut vis = unsafe { DocumentVisitor::new(json.len(), &shared) };
             parser.parse_dom(&mut vis, None)?;
             let idx = parser.read.index();
             if idx > json.len() {
@@ -1480,12 +1481,14 @@ impl Value {
     #[inline(never)]
     pub(crate) fn parse_without_padding<'de, R: Reader<'de>>(
         &mut self,
-        shared: &mut Shared,
+        arena: &mut SharedArena,
         strbuf: &mut Vec<u8>,
         parser: &mut Parser<R>,
     ) -> Result<()> {
         let remain_len = parser.read.remain();
-        let mut vis = DocumentVisitor::new(remain_len, shared);
+        // SAFETY: `&mut SharedArena` guarantees unique, non-reentrant write access to `Shared.alloc`
+        // for the lifetime of `vis`, without ever forming `&mut Shared`.
+        let mut vis = unsafe { DocumentVisitor::new(remain_len, arena.as_shared()) };
         parser.parse_dom(&mut vis, Some(strbuf))?;
         let root = vis.root;
         drop(vis);
@@ -1495,22 +1498,25 @@ impl Value {
 }
 
 pub(crate) struct DocumentVisitor<'a> {
-    pub(crate) shared: *mut Shared,
+    pub(crate) shared: *const Shared,
     pub(crate) nodes: NodeBuf,
     pub(crate) parent: usize,
     pub(crate) nodes_start: usize,
     pub(crate) root: NonNull<Value>,
-    _marker: std::marker::PhantomData<&'a mut Shared>,
+    _marker: std::marker::PhantomData<&'a Shared>,
 }
 
 impl<'a> DocumentVisitor<'a> {
-    fn new(json_len: usize, shared: &'a mut Shared) -> Self {
+    /// # Safety
+    /// Caller must hold exclusive (single-threaded, non-reentrant) write access to `shared.alloc`
+    /// for the entire lifetime `'a` of the returned `DocumentVisitor`.
+    unsafe fn new(json_len: usize, shared: &'a Shared) -> Self {
         // `NodeBuf::push` grows dynamically on cold paths (e.g. deeply nested truncated inputs),
         // so we can keep the initial reservation tight for small documents.
         let max_len = (json_len / 2) + 2;
         let nodes = NodeBuf::with_capacity(max_len);
-        let shared = shared as *mut Shared;
-        (shared as *const Shared).expose_provenance();
+        let shared = shared as *const Shared;
+        shared.expose_provenance();
         DocumentVisitor {
             shared,
             nodes,
@@ -1603,15 +1609,17 @@ impl<'a> DocumentVisitor<'a> {
             let children_count = self.nodes_len() - (parent + 1);
             let real_count = children_count + Value::HEAD_NODE_COUNT;
             let layout = Layout::array::<Value>(real_count).unwrap();
-            let hdr = (*self.shared).get_alloc().alloc_layout(layout).as_ptr()
-                as *mut ManuallyDrop<Value>;
+            let hdr = (*self.shared)
+                .alloc_unchecked()
+                .alloc_layout(layout)
+                .as_ptr() as *mut ManuallyDrop<Value>;
 
             (hdr as *const ManuallyDrop<Value>).expose_provenance();
 
             let elems = hdr.add(Value::HEAD_NODE_COUNT);
             self.nodes.copy_to(parent + 1, elems, children_count);
 
-            (hdr as *mut MetaNode).write(MetaNode::new(self.shared as *const _));
+            (hdr as *mut MetaNode).write(MetaNode::new(self.shared));
 
             let idx = parent - self.parent;
             if idx > Meta::MAX_DOM_IDX as usize || len > u32::MAX as usize {
@@ -1628,8 +1636,8 @@ impl<'a> DocumentVisitor<'a> {
     fn visit_root(&mut self) {
         // should alloc root node in the bump allocator
         let start = self.nodes_start;
-        let ptr = self.shared as *const Shared;
-        let tuple_ref = unsafe { (*self.shared).get_alloc() }
+        let ptr = self.shared;
+        let tuple_ref = unsafe { (*self.shared).alloc_unchecked() }
             .alloc(RootSlot(MetaNode::new(ptr), Value::default()));
 
         // Expose provenance of the full RootSlot(MetaNode, Value) allocation so that
@@ -1676,8 +1684,7 @@ impl<'a> DocumentVisitor<'a> {
 impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
     #[inline(always)]
     fn visit_dom_start(&mut self) -> bool {
-        let shared = self.shared as *const Shared;
-        self.push_meta(MetaNode::new(shared));
+        self.push_meta(MetaNode::new(self.shared));
         self.nodes_start = self.nodes_len();
         assert_eq!(self.nodes_len(), 1);
         true
@@ -1700,7 +1707,7 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        let s = unsafe { &mut *self.shared }.get_alloc().alloc_str(val);
+        let s = unsafe { (*self.shared).alloc_unchecked() }.alloc_str(val);
         self.push_node(Self::pack_str_prechecked(Meta::RAWNUM_NODE, idx as u32, s))
     }
 
@@ -1759,7 +1766,7 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        let s = unsafe { &mut *self.shared }.get_alloc().alloc_str(val);
+        let s = unsafe { (*self.shared).alloc_unchecked() }.alloc_str(val);
         self.push_node(Self::pack_str_prechecked(Meta::STR_NODE, idx as u32, s))
     }
 
