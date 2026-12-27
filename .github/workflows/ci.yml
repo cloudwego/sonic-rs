@@ -115,8 +115,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - name: Run Miri
+      - name: Run Miri (lib, Stacked Borrows)
         run: cargo miri test --all-features --lib
+      - name: Run Miri (soundness integration tests, Stacked Borrows Debug)
+        run: >-
+          cargo miri test
+          --test soundness_reader_race
+          --test soundness_dom_aliasing
+          --test soundness_utf8_oob
+      - name: Run Miri (soundness + NodeBuf, Tree Borrows Debug)
+        env:
+          MIRIFLAGS: -Zmiri-tree-borrows
+        run: |
+          cargo miri test --lib value::tls_buffer::tests
+          cargo miri test \
+            --test soundness_reader_race \
+            --test soundness_dom_aliasing \
+            --test soundness_utf8_oob
+      - name: Run Miri (soundness integration tests, Stacked Borrows Release)
+        run: >-
+          cargo miri test --release
+          --test soundness_reader_race
+          --test soundness_dom_aliasing
+          --test soundness_utf8_oob
 
   clippy_lint:
     name: Format check
