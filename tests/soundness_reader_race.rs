@@ -5,8 +5,8 @@
 use bytes::Bytes;
 use faststr::FastStr;
 use sonic_rs::{
-    from_slice, from_str, to_object_iter, Deserializer, JsonInput, JsonValueTrait, OwnedLazyValue,
-    Value,
+    from_slice, from_str, get, to_object_iter, ArrayJsonIter, Deserializer, JsonInput,
+    JsonValueTrait, ObjectJsonIter, OwnedLazyValue, Read, Value,
 };
 
 #[test]
@@ -52,4 +52,25 @@ fn json_input_invalid_utf8_no_ub() {
     let slice = (&bad).to_json_slice();
     assert_eq!(slice.as_ref(), &[0xff, 0xfe]);
     assert!(from_slice::<Value>(&bad).is_err());
+}
+
+#[test]
+fn reader_and_iters_preserve_send_sync_and_owned_move() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Read<'static>>();
+    assert_send_sync::<ArrayJsonIter<'static>>();
+    assert_send_sync::<ObjectJsonIter<'static>>();
+
+    // Move an `OwnedFastStr`-backed iterator across a function boundary and consume it.
+    let fs = FastStr::new(r#"{"a":{"k":"v"}}"#);
+    let lv = get(&fs, ["a"]).unwrap();
+    let iter = lv.into_object_iter().unwrap();
+    let consume = |it: ObjectJsonIter<'_>| {
+        it.map(|r| {
+            let (k, v) = r.unwrap();
+            (k.into_owned(), v.as_raw_str().to_owned())
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(consume(iter), vec![("k".to_string(), "\"v\"".to_string())]);
 }

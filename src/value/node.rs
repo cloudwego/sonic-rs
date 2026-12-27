@@ -235,6 +235,18 @@ impl Meta {
         Self { val }
     }
 
+    /// Pack a DOM node when the caller has already verified `kind` and `idx <= MAX_DOM_IDX`.
+    #[inline(always)]
+    fn pack_dom_node_prechecked(kind: u64, idx: u32, len: u32) -> Self {
+        debug_assert!(matches!(
+            kind,
+            Self::ARR_NODE | Self::OBJ_NODE | Self::STR_NODE | Self::RAWNUM_NODE
+        ));
+        debug_assert!(idx <= Self::MAX_DOM_IDX);
+        let val = kind | ((idx as u64) << Self::KIND_BITS) | ((len as u64) << Self::LEN_OFFSET);
+        Self { val }
+    }
+
     fn pack_static_str(kind: u64, len: usize) -> Self {
         assert!(len < (u32::MAX as usize));
         assert!(kind == Self::STATIC_STR);
@@ -1113,6 +1125,7 @@ impl Value {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn pack_str(kind: u64, idx: usize, val: &str) -> Self {
         assert!(
@@ -1191,6 +1204,7 @@ impl Value {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn copy_str_in(kind: u64, val: &str, idx: usize, shared: &mut Shared) -> Self {
         assert!(
@@ -1492,9 +1506,9 @@ pub(crate) struct DocumentVisitor<'a> {
 
 impl<'a> DocumentVisitor<'a> {
     fn new(json_len: usize, shared: &'a mut Shared) -> Self {
-        // Reserve enough for completed sibling nodes (<= json_len / 2 + 1) plus
-        // up to MAX_ALLOWED_DEPTH open container headers on truncated inputs.
-        let max_len = (json_len / 2) + (crate::parser::MAX_ALLOWED_DEPTH as usize) + 4;
+        // `NodeBuf::push` grows dynamically on cold paths (e.g. deeply nested truncated inputs),
+        // so we can keep the initial reservation tight for small documents.
+        let max_len = (json_len / 2) + 2;
         let nodes = NodeBuf::with_capacity(max_len);
         let shared = shared as *mut Shared;
         (shared as *const Shared).expose_provenance();
@@ -1593,7 +1607,7 @@ impl<'a> DocumentVisitor<'a> {
                 return false;
             }
             let container = self.nodes.node_mut(parent);
-            container.meta = Meta::pack_dom_node(kind, idx as u32, len as u32);
+            container.meta = Meta::pack_dom_node_prechecked(kind, idx as u32, len as u32);
             container.data.arr_elems = NonNull::new_unchecked(elems as *mut _);
             self.nodes.truncate(parent + 1);
         }
@@ -1636,6 +1650,16 @@ impl<'a> DocumentVisitor<'a> {
     fn push_raw(&mut self, val: ManuallyDrop<Value>) -> bool {
         self.nodes.push(val)
     }
+
+    #[inline(always)]
+    fn pack_str_prechecked(kind: u64, idx: u32, s: &str) -> Value {
+        Value {
+            meta: Meta::pack_dom_node_prechecked(kind, idx, s.len() as u32),
+            data: Data {
+                dom_str: unsafe { NonNull::new_unchecked(s.as_ptr() as *mut _) },
+            },
+        }
+    }
 }
 
 impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
@@ -1665,8 +1689,8 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        let node = Value::copy_str_in(Meta::RAWNUM_NODE, val, idx, unsafe { &mut *self.shared });
-        self.push_node(node)
+        let s = unsafe { &mut *self.shared }.get_alloc().alloc_str(val);
+        self.push_node(Self::pack_str_prechecked(Meta::RAWNUM_NODE, idx as u32, s))
     }
 
     #[inline(always)]
@@ -1675,7 +1699,11 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        self.push_node(Value::pack_str(Meta::RAWNUM_NODE, idx, val))
+        self.push_node(Self::pack_str_prechecked(
+            Meta::RAWNUM_NODE,
+            idx as u32,
+            val,
+        ))
     }
 
     #[inline(always)]
@@ -1720,8 +1748,8 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        let node = Value::copy_str_in(Meta::STR_NODE, val, idx, unsafe { &mut *self.shared });
-        self.push_node(node)
+        let s = unsafe { &mut *self.shared }.get_alloc().alloc_str(val);
+        self.push_node(Self::pack_str_prechecked(Meta::STR_NODE, idx as u32, s))
     }
 
     #[inline(always)]
@@ -1730,7 +1758,7 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
         if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
             return false;
         }
-        self.push_node(Value::pack_str(Meta::STR_NODE, idx, val))
+        self.push_node(Self::pack_str_prechecked(Meta::STR_NODE, idx as u32, val))
     }
 
     #[inline(always)]

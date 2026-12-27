@@ -189,7 +189,11 @@ impl<'a> From<ReadInput<'a>> for PinnedInput<'a> {
 /// assert_eq!(num, 123);
 /// ```
 pub struct Read<'a> {
-    // pin the input JSON, because `slice` will reference it
+    // Cached borrowed slice for all non-owned inputs (`Slice`, `BorrowedFastStr`, `BorrowedBytes`)
+    // to avoid 4-way `PinnedInput` dispatch on every `peek`/`next` without holding a raw pointer
+    // into `OwnedFastStr(Pin<Box<FastStr>>)`.
+    slice: Option<&'a [u8]>,
+    // Owns or borrows the backing JSON input referenced by `slice`.
     input: PinnedInput<'a>,
     pub(crate) index: usize,
     // next invalid utf8 position, if not found, will be usize::MAX
@@ -216,15 +220,22 @@ impl<'a> Read<'a> {
     }
 
     fn from_pinned(input: PinnedInput<'a>, validate_utf8: bool) -> Self {
-        let slice = input.as_slice();
+        let slice = match &input {
+            PinnedInput::Slice(s) => Some(*s),
+            PinnedInput::BorrowedFastStr(f) => Some((*f).as_bytes()),
+            PinnedInput::BorrowedBytes(b) => Some((*b).as_ref()),
+            PinnedInput::OwnedFastStr(_) => None,
+        };
+        let slice_ref = slice.unwrap_or_else(|| input.as_slice());
 
         // validate the utf-8 at first for slice
         let next_invalid_utf8 = validate_utf8
-            .then(|| from_utf8(slice).err().map(|e| e.offset()))
+            .then(|| from_utf8(slice_ref).err().map(|e| e.offset()))
             .flatten()
             .unwrap_or(usize::MAX);
 
         Self {
+            slice,
             input,
             index: 0,
             next_invalid_utf8,
@@ -237,7 +248,10 @@ impl<'a> Read<'a> {
 
     #[inline(always)]
     fn slice(&self) -> &'a [u8] {
-        self.input.as_slice()
+        match self.slice {
+            Some(s) => s,
+            None => self.input.as_slice(),
+        }
     }
 }
 
@@ -255,7 +269,8 @@ impl<'a> Reader<'a> for Read<'a> {
     #[inline(always)]
     fn peek_n(&self, n: usize) -> Option<&'a [u8]> {
         let end = self.index + n;
-        (end <= self.slice().len()).then(|| &self.slice()[self.index..end])
+        let slice = self.slice();
+        (end <= slice.len()).then(|| &slice[self.index..end])
     }
 
     #[inline(always)]
