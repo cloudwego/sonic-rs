@@ -871,7 +871,15 @@ where
 
     #[inline(always)]
     pub fn parse_str<'own>(&mut self, buf: &'own mut Vec<u8>) -> Result<Reference<'de, 'own, str>> {
-        match self.parse_string_raw(buf) {
+        self.parse_str_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_str_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<Reference<'de, 'own, str>> {
+        match self.parse_string_raw_with_capacity::<INITIAL_CAPACITY>(buf) {
             Ok(ParsedSlice::Copied(buf)) => {
                 if self.check_invalid_utf8(self.cfg.utf8_lossy)? {
                     // repr the invalid utf-8
@@ -1079,6 +1087,14 @@ where
         &mut self,
         buf: &'own mut Vec<u8>,
     ) -> Result<ParsedSlice<'de, 'own>> {
+        self.parse_string_raw_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_string_raw_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<ParsedSlice<'de, 'own>> {
         // now reader is start after `"`, so we can directly skipstring
         let start = self.read.index();
         #[cfg(all(target_feature = "neon", target_arch = "aarch64"))]
@@ -1109,6 +1125,9 @@ where
 
                 // copy unescaped parts to buf
                 buf.clear();
+                if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                    buf.reserve(INITIAL_CAPACITY);
+                }
                 buf.extend_from_slice(&self.read.as_u8_slice()[start..self.read.index() - 1]);
 
                 return unsafe { self.parse_string_escaped(buf) };
@@ -1128,6 +1147,9 @@ where
                 }
                 b'\\' => {
                     buf.clear();
+                    if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                        buf.reserve(INITIAL_CAPACITY);
+                    }
                     buf.extend_from_slice(self.read.slice_unchecked(start, self.read.index()));
                     self.read.eat(1);
                     return unsafe { self.parse_string_escaped(buf) };
@@ -1791,7 +1813,7 @@ where
         }
 
         loop {
-            let key = self.parse_string_raw(temp_buf)?;
+            let key = self.parse_string_raw_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(temp_buf)?;
             self.parse_object_clo()?;
             if key.len() == target_key.len() && key.as_ref() == target_key.as_bytes() {
                 return Ok(());
@@ -1899,11 +1921,23 @@ where
     where
         P::Item: Index,
     {
-        // temp buf reused when parsing each escaped key
-        let mut temp_buf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        // Unescaped keys borrow the input and do not need a scratch allocation.
+        self.get_from_with_scratch(path, checked, &mut Vec::new())
+    }
+
+    pub(crate) fn get_from_with_scratch<P: IntoIterator>(
+        &mut self,
+        path: P,
+        checked: bool,
+        temp_buf: &mut Vec<u8>,
+    ) -> Result<(&'de [u8], ParseStatus)>
+    where
+        P::Item: Index,
+    {
+        temp_buf.clear();
         for jp in path.into_iter() {
             if let Some(key) = jp.as_key() {
-                self.get_from_object(key, &mut temp_buf, checked)
+                self.get_from_object(key, temp_buf, checked)
             } else if let Some(index) = jp.as_index() {
                 self.get_from_array(index, checked)
             } else {
@@ -1913,17 +1947,22 @@ where
         self.skip_one(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_many_rec(
         &mut self,
         node: &PointerTreeNode,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         strbuf: &mut Vec<u8>,
         remain: &mut usize,
         is_safe: bool,
         validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         // all path has parsed
         if *remain == 0 {
+            if need_full_container {
+                self.skip_one(true)?;
+            }
             return Ok(());
         }
 
@@ -1936,6 +1975,7 @@ where
         // need write to out, record the start position
         let start = self.read.index();
         let slice: &'de [u8];
+        let child_need_full = need_full_container || !node.order.is_empty();
 
         let mut status = ParseStatus::None;
         match &node.children {
@@ -1945,13 +1985,29 @@ where
             }
             PointerTreeInner::Index(midxs) => {
                 self.enter_nested()?;
-                let ret = self.get_many_index(midxs, strbuf, out, remain, is_safe, validate_utf8);
+                let ret = self.get_many_index(
+                    midxs,
+                    strbuf,
+                    out,
+                    remain,
+                    is_safe,
+                    validate_utf8,
+                    child_need_full,
+                );
                 self.leave_nested();
                 ret?
             }
             PointerTreeInner::Key(mkeys) => {
                 self.enter_nested()?;
-                let ret = self.get_many_keys(mkeys, strbuf, out, remain, is_safe, validate_utf8);
+                let ret = self.get_many_keys(
+                    mkeys,
+                    strbuf,
+                    out,
+                    remain,
+                    is_safe,
+                    validate_utf8,
+                    child_need_full,
+                );
                 self.leave_nested();
                 ret?
             }
@@ -1960,23 +2016,27 @@ where
         if !node.order.is_empty() {
             slice = self.read.slice_unchecked(start, self.read.index());
             let lv = LazyValue::new(slice.into(), status.into());
+            // Each path at this node is filled together, so one slot tells us if it is new.
+            if out[node.order[0]].is_none() {
+                *remain -= node.order.len();
+            }
             for p in &node.order {
                 out[*p] = Some(lv.clone());
             }
-            *remain -= node.order.len();
         }
         Ok(())
     }
 
-    #[allow(clippy::mutable_key_type)]
+    #[allow(clippy::mutable_key_type, clippy::too_many_arguments)]
     fn get_many_keys(
         &mut self,
         mkeys: &MultiKey,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
         validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         // `parse_str` only clears the buffer before copying an escaped key, so a
         // key parsed earlier (by the caller or an earlier sibling) can leave its
@@ -2006,17 +2066,26 @@ where
 
         loop {
             let key_hit = if validate_utf8 {
-                let raw_key = self.parse_string_raw(strbuf)?;
+                let raw_key =
+                    self.parse_string_raw_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(strbuf)?;
                 let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
                 mkeys.get(key)
             } else {
-                let key = self.parse_str(strbuf)?;
+                let key = self.parse_str_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(strbuf)?;
                 mkeys.get(key.deref())
             };
             self.parse_object_clo()?;
             if let Some(val) = key_hit {
-                self.get_many_rec(val, out, strbuf, remain, checked, validate_utf8)?;
-                if *remain == 0 {
+                self.get_many_rec(
+                    val,
+                    out,
+                    strbuf,
+                    remain,
+                    checked,
+                    validate_utf8,
+                    need_full_container,
+                )?;
+                if *remain == 0 && !need_full_container {
                     break;
                 }
             } else if checked {
@@ -2070,14 +2139,16 @@ where
         reader.slice_unchecked(start, start + reader.remain())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_many_index(
         &mut self,
         midx: &MultiIndex,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
         validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         match self.skip_space() {
             Some(b'[') => {}
@@ -2095,9 +2166,17 @@ where
 
         loop {
             if let Some(val) = midx.get(&index) {
-                self.get_many_rec(val, out, strbuf, remain, checked, validate_utf8)?;
+                self.get_many_rec(
+                    val,
+                    out,
+                    strbuf,
+                    remain,
+                    checked,
+                    validate_utf8,
+                    need_full_container,
+                )?;
                 visited += 1;
-                if *remain == 0 {
+                if *remain == 0 && !need_full_container {
                     break;
                 }
             } else if checked {
@@ -2139,12 +2218,35 @@ where
             }
         }
 
-        // check whether remaining unknown keys
-        if visited < midx.len() {
+        // check whether any unvisited requested index still has unresolved output slots
+        if *remain > 0
+            && visited < midx.len()
+            && midx
+                .iter()
+                .any(|(&idx, child)| idx > index && Self::has_unresolved_slot(child, out))
+        {
             perr!(self, GetIndexOutOfArray)
         } else {
             Ok(())
         }
+    }
+
+    #[cold]
+    fn has_unresolved_slot(root: &PointerTreeNode, out: &[Option<LazyValue<'de>>]) -> bool {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(&first) = node.order.first() {
+                if out[first].is_none() {
+                    return true;
+                }
+            }
+            match &node.children {
+                PointerTreeInner::Empty => {}
+                PointerTreeInner::Index(midx) => stack.extend(midx.values()),
+                PointerTreeInner::Key(mkeys) => stack.extend(mkeys.values()),
+            }
+        }
+        false
     }
 
     pub(crate) fn get_many(
@@ -2153,7 +2255,7 @@ where
         is_safe: bool,
         validate_utf8: bool,
     ) -> Result<Vec<Option<LazyValue<'de>>>> {
-        let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        let mut strbuf = Vec::new();
         let mut remain = tree.size();
         let mut out: Vec<Option<LazyValue<'de>>> = Vec::with_capacity(tree.size());
         out.resize(tree.size(), Option::default());
@@ -2165,8 +2267,35 @@ where
             &mut remain,
             is_safe,
             validate_utf8,
+            false,
         )?;
         Ok(out)
+    }
+
+    pub(crate) fn get_many_into(
+        &mut self,
+        tree: &PointerTree,
+        out: &mut [Option<LazyValue<'de>>],
+        strbuf: &mut Vec<u8>,
+        validate_utf8: bool,
+    ) -> Result<()> {
+        if out.len() != tree.size() {
+            return Err(crate::error::make_error(
+                "Output slice length must match pointer tree size".into(),
+            ));
+        }
+        out.fill_with(|| None);
+        strbuf.clear();
+        let mut remain = tree.size();
+        self.get_many_rec(
+            &tree.root,
+            out,
+            strbuf,
+            &mut remain,
+            true,
+            validate_utf8,
+            false,
+        )
     }
 
     #[cold]
