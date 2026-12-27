@@ -353,6 +353,8 @@ fn number_of_digits_decimal_left_shift(d: &Decimal, mut shift: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::string::String;
+
     use super::parse_decimal;
 
     #[test]

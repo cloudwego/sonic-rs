@@ -713,11 +713,16 @@ mod test {
         )
     }
 
-    // Verify bounded stack usage on a standard 2 MiB thread stack.
+    // Verify bounded stack usage: 2 MiB in release builds (unoptimized debug frames are much larger).
     #[cfg(not(target_family = "wasm"))]
     fn with_bounded_stack(f: impl FnOnce() + Send + 'static) {
+        let stack_size = if cfg!(debug_assertions) {
+            16 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
         std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
+            .stack_size(stack_size)
             .spawn(f)
             .unwrap()
             .join()
@@ -733,10 +738,10 @@ mod test {
                 for keys in [false, true] {
                     let mut tree = PointerTree::new();
                     let json = if keys {
-                        tree.add_path(std::iter::repeat("a").take(depth));
+                        tree.add_path(vec!["a"; depth]);
                         format!("{}0{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
                     } else {
-                        tree.add_path(std::iter::repeat(0usize).take(depth));
+                        tree.add_path(vec![0usize; depth]);
                         format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
                     };
                     for checked in [true, false] {
