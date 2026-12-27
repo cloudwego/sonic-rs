@@ -264,7 +264,7 @@ impl<'de> Visitor<'de> for ValueBuilder {
     where
         A: SeqAccess<'de>,
     {
-        let mut array = Array::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut array = Array::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
         while let Some(item) = seq.next_element_seed(ValueBuilder)? {
             array.push(item);
         }
@@ -275,7 +275,7 @@ impl<'de> Visitor<'de> for ValueBuilder {
     where
         A: MapAccess<'de>,
     {
-        let mut object = Object::with_capacity(map.size_hint().unwrap_or(0));
+        let mut object = Object::with_capacity(map.size_hint().unwrap_or(0).min(4096));
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(ValueBuilder)?;
             object.insert(&key, value);

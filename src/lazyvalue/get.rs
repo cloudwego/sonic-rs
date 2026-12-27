@@ -713,12 +713,11 @@ mod test {
         )
     }
 
-    // Preserve the PR's large-stack setup for recursive traversal boundary tests.
-    // Iterative skipped-value tests below use the ordinary test-thread stack.
+    // Verify bounded stack usage on a standard 2 MiB thread stack.
     #[cfg(not(target_family = "wasm"))]
-    fn with_big_stack(f: impl FnOnce() + Send + 'static) {
+    fn with_bounded_stack(f: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
+            .stack_size(2 * 1024 * 1024)
             .spawn(f)
             .unwrap()
             .join()
@@ -728,16 +727,16 @@ mod test {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn test_get_many_recursion_limit() {
-        with_big_stack(|| {
+        with_bounded_stack(|| {
             // Pointer-tree traversal still recurses, even though skipping does not.
             for depth in [1, 2, 32, 254, 255, 1000] {
                 for keys in [false, true] {
                     let mut tree = PointerTree::new();
                     let json = if keys {
-                        tree.add_path(std::iter::repeat_n("a", depth));
+                        tree.add_path(std::iter::repeat("a").take(depth));
                         format!("{}0{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
                     } else {
-                        tree.add_path(std::iter::repeat_n(0usize, depth));
+                        tree.add_path(std::iter::repeat(0usize).take(depth));
                         format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
                     };
                     for checked in [true, false] {
