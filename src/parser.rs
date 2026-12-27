@@ -1945,8 +1945,7 @@ where
             }
             PointerTreeInner::Index(midxs) => {
                 self.enter_nested()?;
-                let ret =
-                    self.get_many_index(midxs, strbuf, out, remain, is_safe, validate_utf8);
+                let ret = self.get_many_index(midxs, strbuf, out, remain, is_safe, validate_utf8);
                 self.leave_nested();
                 ret?
             }
