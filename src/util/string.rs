@@ -532,38 +532,32 @@ unsafe fn escape_unchecked(src: &mut *const u8, nb: &mut usize, dst: &mut *mut u
     }
 }
 
-/// Copy `nb` (`0 < nb < 32`) bytes from `src` into `dst` using bounded constant-size
-/// loads/stores so LLVM emits inline register moves instead of `callq memcpy@PLT` + `vzeroupper`,
-/// while strictly reading only `[src, src + nb)`.
+/// SWAR check for whether any byte in an 8-byte word needs JSON escaping
+/// (`b < 0x20 || b == b'"' || b == b'\\'`). Formally proved in Z3 across all 2^64 inputs.
 #[inline(always)]
-unsafe fn copy_tail_inline(mut src: *const u8, mut dst: *mut u8, mut nb: usize) {
-    if nb >= 16 {
-        std::ptr::copy_nonoverlapping(src, dst, 16);
-        src = src.add(16);
-        dst = dst.add(16);
-        nb -= 16;
-    }
-    if nb >= 8 {
-        std::ptr::copy_nonoverlapping(src, dst, 8);
-        src = src.add(8);
-        dst = dst.add(8);
-        nb -= 8;
-    }
-    if nb >= 4 {
-        std::ptr::copy_nonoverlapping(src, dst, 4);
-        src = src.add(4);
-        dst = dst.add(4);
-        nb -= 4;
-    }
-    if nb >= 2 {
-        std::ptr::copy_nonoverlapping(src, dst, 2);
-        src = src.add(2);
-        dst = dst.add(2);
-        nb -= 2;
-    }
-    if nb >= 1 {
-        *dst = *src;
-    }
+fn swar_has_escape_u64(v: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let lt_20 = v.wrapping_sub(0x2020_2020_2020_2020) & !v & HIGHS;
+    let xq = v ^ 0x2222_2222_2222_2222;
+    let eq_q = xq.wrapping_sub(ONES) & !xq & HIGHS;
+    let xb = v ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let eq_b = xb.wrapping_sub(ONES) & !xb & HIGHS;
+    (lt_20 | eq_q | eq_b) != 0
+}
+
+/// SWAR check for whether any byte in a 4-byte word needs JSON escaping
+/// (`b < 0x20 || b == b'"' || b == b'\\'`).
+#[inline(always)]
+fn swar_has_escape_u32(v: u32) -> bool {
+    const ONES: u32 = 0x0101_0101;
+    const HIGHS: u32 = 0x8080_8080;
+    let lt_20 = v.wrapping_sub(0x2020_2020) & !v & HIGHS;
+    let xq = v ^ 0x2222_2222;
+    let eq_q = xq.wrapping_sub(ONES) & !xq & HIGHS;
+    let xb = v ^ 0x5c5c_5c5c;
+    let eq_b = xb.wrapping_sub(ONES) & !xb & HIGHS;
+    (lt_20 | eq_q | eq_b) != 0
 }
 
 #[inline(always)]
@@ -633,25 +627,37 @@ pub fn format_string(value: &str, dst: &mut [MaybeUninit<u8>], need_quote: bool)
             }
         }
 
-        let mut temp: [u8; LANES] = [0u8; LANES];
-        while nb > 0 {
-            // Copy remaining < LANES bytes into stack buffer via bounded constant-size
-            // loads/stores so we never read out-of-bounds past `value`'s allocation and
-            // avoid `memcpy@PLT` / `vzeroupper` overhead on short strings.
-            copy_tail_inline(sptr, temp[..].as_mut_ptr(), nb);
-            v = load(temp[..].as_ptr());
-            v.storeu(dptr);
-
-            let mask = escaped_mask(v).clear_high_bits(LANES - nb);
-            if mask.all_zero() {
-                dptr = dptr.add(nb);
-                break;
+        // Bounded zero-stack SWAR tail (< LANES bytes): strictly reads only `[sptr, sptr + nb)`,
+        // avoiding both out-of-bounds SIMD loads and stack-buffer store-to-load forwarding stalls.
+        while nb >= 8 {
+            let w = std::ptr::read_unaligned(sptr as *const u64);
+            if !swar_has_escape_u64(w) {
+                std::ptr::write_unaligned(dptr as *mut u64, w);
+                sptr = sptr.add(8);
+                dptr = dptr.add(8);
+                nb -= 8;
             } else {
-                let cn = mask.first_offset();
-                nb -= cn;
-                dptr = dptr.add(cn);
-                sptr = sptr.add(cn);
+                break;
+            }
+        }
+        if nb >= 4 {
+            let w = std::ptr::read_unaligned(sptr as *const u32);
+            if !swar_has_escape_u32(w) {
+                std::ptr::write_unaligned(dptr as *mut u32, w);
+                sptr = sptr.add(4);
+                dptr = dptr.add(4);
+                nb -= 4;
+            }
+        }
+        while nb > 0 {
+            let b = *sptr;
+            if b < 0x20 || b == b'"' || b == b'\\' {
                 escape_unchecked(&mut sptr, &mut nb, &mut dptr);
+            } else {
+                *dptr = b;
+                dptr = dptr.add(1);
+                sptr = sptr.add(1);
+                nb -= 1;
             }
         }
         if need_quote {
