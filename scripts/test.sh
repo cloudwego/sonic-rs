@@ -4,6 +4,14 @@ set -ex
 
 cargo test
 
+cargo test --manifest-path sonic-simd/Cargo.toml
+
+cargo test --manifest-path sonic-simd/Cargo.toml --release
+
+cargo test --manifest-path sonic-number/Cargo.toml
+
+cargo test --manifest-path sonic-number/Cargo.toml --release
+
 cargo test --features arbitrary_precision
 
 cargo test --features sort_keys
@@ -20,7 +28,3 @@ for example in $examples; do
     echo "Running example $example"
     cargo run --example $example
 done
-
-
-
-

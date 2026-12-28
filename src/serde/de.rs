@@ -1,7 +1,7 @@
 //! Deserialize JSON data to a Rust data structure.
 
 // The code is cloned from [serde_json](https://github.com/serde-rs/json) and modified necessary parts.
-use std::{marker::PhantomData, mem::ManuallyDrop, ptr::slice_from_raw_parts, sync::Arc};
+use std::marker::PhantomData;
 
 use serde::{
     de::{self, Expected, Unexpected},
@@ -17,8 +17,9 @@ use crate::{
     },
     parser::{as_str, ParseStatus, ParsedSlice, Parser, Reference},
     reader::{Read, Reader},
-    value::{node::Value, shared::Shared},
-    JsonInput, OwnedLazyValue,
+    serde::hand_off,
+    value::{node::Value, shared::SharedArena},
+    JsonInput,
 };
 
 //////////////////////////////////////////////////////////////////////////////
@@ -27,7 +28,7 @@ use crate::{
 pub struct Deserializer<R> {
     pub(crate) parser: Parser<R>,
     scratch: Vec<u8>,
-    shared: Option<Arc<Shared>>, // the shared allocator for `Value`
+    shared: Option<SharedArena>, // unique writer handle to the shared allocator for `Value`
 }
 
 // some functions only used for struct visitors.
@@ -372,10 +373,15 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         let (raw, status) = self.parser.skip_one(true)?;
+        if self.parser.read.next_invalid_utf8() < self.parser.read.index() {
+            self.parser.read.check_utf8_final()?;
+        }
+        let s = as_str(raw);
+        let _guard = crate::lazyvalue::de::TrustedSliceGuard::enter(s);
         if status == ParseStatus::HasEscaped {
-            visitor.visit_str(as_str(raw))
+            visitor.visit_str(s)
         } else {
-            visitor.visit_borrowed_str(as_str(raw))
+            visitor.visit_borrowed_str(s)
         }
     }
 
@@ -383,17 +389,7 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
     where
         V: de::Visitor<'de>,
     {
-        let val = ManuallyDrop::new(self.parser.get_owned_lazyvalue(true)?);
-        // #Safety
-        // the json is validate before parsing json, and we pass the document using visit_bytes
-        // here.
-        unsafe {
-            let binary = &*slice_from_raw_parts(
-                &val as *const _ as *const u8,
-                std::mem::size_of::<OwnedLazyValue>(),
-            );
-            visitor.visit_bytes(binary)
-        }
+        hand_off::hand_off(self.parser.get_owned_lazyvalue(true)?, visitor)
     }
 
     fn deserialize_value<V>(&mut self, visitor: V) -> Result<V::Value>
@@ -430,35 +426,43 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                     self.parser.read.check_invalid_utf8();
                 }
             } else {
-                let n = val.parse_with_padding(json, cfg)?;
-                self.parser.read.eat(n);
+                let invalid_pos = self.parser.read.next_invalid_utf8();
+                if invalid_pos != usize::MAX {
+                    // Only feed the valid UTF-8 prefix into `parse_with_padding` so
+                    // `from_utf8_unchecked` inside string parsing NEVER observes invalid
+                    // UTF-8 bytes before returning an error.
+                    let valid_prefix = &json[..invalid_pos.min(json.len())];
+                    match val.parse_with_padding(valid_prefix, cfg) {
+                        Ok(n) => {
+                            if n > valid_prefix.len() {
+                                self.parser.read.check_utf8_final()?;
+                            }
+                            self.parser.read.eat(n);
+                        }
+                        Err(err) => {
+                            if err.is_eof() || err.offset() >= valid_prefix.len() {
+                                self.parser.read.check_utf8_final()?;
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let n = val.parse_with_padding(json, cfg)?;
+                    self.parser.read.eat(n);
+                }
             }
         } else {
-            let shared = unsafe {
-                if self.shared.is_none() {
-                    self.shared = Some(Arc::new(Shared::default()));
-                }
-                let shared = self.shared.as_mut().unwrap();
-                let ptr = Arc::as_ptr(shared);
-                // Expose Arc allocation provenance for pack_shared's
-                // Arc::increment_strong_count (needs access via with_exposed_provenance).
-                ptr.expose_provenance();
-                &mut *(ptr as *mut _)
-            };
+            // Reuse a single `SharedArena` across nested/streamed `Value`s without ever forming
+            // `&mut Shared` while `Arc<Shared>` is shared (`strong_count > 1`). Reset in place
+            // when uniquely owned or rotate past the byte cap to bound long-stream memory.
+            let arena = self.shared.get_or_insert_with(SharedArena::new);
+            arena.prepare_for_next();
             // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
             // copy
-            val.parse_without_padding(shared, &mut self.scratch, &mut self.parser)?
+            val.parse_without_padding(arena, &mut self.scratch, &mut self.parser)?
         };
 
-        let val = ManuallyDrop::new(val);
-        // #Safety
-        // the json is validate before parsing json, and we pass the document using visit_bytes
-        // here.
-        unsafe {
-            let binary =
-                &*slice_from_raw_parts(&val as *const _ as *const u8, std::mem::size_of::<Value>());
-            visitor.visit_bytes(binary)
-        }
+        hand_off::hand_off(val, visitor)
     }
 
     // we deserialize json number from string or number types

@@ -212,6 +212,7 @@ impl Decimal {
 pub fn parse_decimal(mut s: &[u8]) -> Decimal {
     let mut d = Decimal::default();
     let start = s;
+    let mut point = 0i64;
 
     while let Some((&b'0', s_next)) = s.split_first() {
         s = s_next;
@@ -238,7 +239,7 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
             s = &s[8..];
         }
         s = s.parse_digits(|digit| d.try_add_digit(digit));
-        d.decimal_point = s.len() as i32 - first.len() as i32;
+        point = -((first.len() - s.len()) as i64);
     }
     if d.num_digits != 0 {
         // Ignore the trailing zeros if there are any
@@ -250,35 +251,21 @@ pub fn parse_decimal(mut s: &[u8]) -> Decimal {
                 break;
             }
         }
-        d.decimal_point += n_trailing_zeros as i32;
+        point += d.num_digits as i64;
         d.num_digits -= n_trailing_zeros;
-        d.decimal_point += d.num_digits as i32;
         if d.num_digits > Decimal::MAX_DIGITS {
             d.truncated = true;
             d.num_digits = Decimal::MAX_DIGITS;
         }
     }
-    if let Some((&ch, s_next)) = s.split_first() {
-        if ch == b'e' || ch == b'E' {
-            s = s_next;
-            let mut neg_exp = false;
-            if let Some((&ch, s_next)) = s.split_first() {
-                neg_exp = ch == b'-';
-                if ch == b'-' || ch == b'+' {
-                    s = s_next;
-                }
-            }
-            let mut exp_num = 0_i32;
-
-            s.parse_digits(|digit| {
-                if exp_num < 0x10000 {
-                    exp_num = 10 * exp_num + digit as i32;
-                }
-            });
-
-            d.decimal_point += if neg_exp { -exp_num } else { exp_num };
-        }
+    if matches!(s.first(), Some(b'e' | b'E')) {
+        // The caller has already validated the exponent syntax.
+        let mut index = 1;
+        point = super::parse_exponent(s, &mut index, point).unwrap_or(point);
     }
+    // Only the final point is bounded. The slow path short-circuits outside
+    // [-324, 309] before doing any decimal shifts.
+    d.decimal_point = point.clamp(-325, 310) as i32;
     for i in d.num_digits..Decimal::MAX_DIGITS_WITHOUT_OVERFLOW {
         d.digits[i] = 0;
     }
@@ -362,4 +349,59 @@ fn number_of_digits_decimal_left_shift(d: &Decimal, mut shift: usize) -> usize {
         }
     }
     num_new_digits
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::String;
+
+    use super::parse_decimal;
+
+    #[test]
+    fn decimal_point_matches_slow_path_boundaries() {
+        for (digits, base) in [("1", 1i128), ("123.45", 3), ("0.001", -2)] {
+            for exp in [
+                -10_000_000_000_000_000_000i128,
+                -10_000,
+                -326 - base,
+                -325 - base,
+                -324 - base,
+                309 - base,
+                310 - base,
+                311 - base,
+                10_000,
+                10_000_000_000_000_000_000,
+            ] {
+                let input = std::format!("{digits}e{exp}");
+                let expected = match base + exp {
+                    ..=-325 => -325,
+                    310.. => 310,
+                    point => point as i32,
+                };
+                assert_eq!(
+                    parse_decimal(input.as_bytes()).decimal_point,
+                    expected,
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_point_cancels_before_clamping() {
+        let mut s = String::from("0.");
+        s.push_str(&"0".repeat(70_000));
+        s.push_str("1e70001");
+        let d = parse_decimal(s.as_bytes());
+        assert_eq!(d.decimal_point, 1);
+
+        let mut huge_neg = String::from("0.");
+        huge_neg.push_str(&"0".repeat(500));
+        huge_neg.push('1');
+        assert_eq!(parse_decimal(huge_neg.as_bytes()).decimal_point, -325);
+
+        let mut huge_pos = String::from("1");
+        huge_pos.push_str(&"0".repeat(500));
+        assert_eq!(parse_decimal(huge_pos.as_bytes()).decimal_point, 310);
+    }
 }
