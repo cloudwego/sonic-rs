@@ -2429,9 +2429,17 @@ where
                         *schema = template.clone();
                     }
                     let object = schema.as_object_mut().expect("schema must be object");
-                    let mut key_values = HashMap::new();
+                    // Index the immutable template once. DOM objects otherwise
+                    // need a linear scan for every incoming field.
+                    let mut key_values = HashMap::with_capacity(object.len());
                     for (key, value) in object.iter_mut() {
-                        key_values.insert(key, value);
+                        key_values.insert(key, (None, value));
+                    }
+                    for (key, original) in tmpl_obj.iter() {
+                        if let Some((slot, _)) = key_values.get_mut(key) {
+                            // DOM lookup returns the first matching template key.
+                            slot.get_or_insert(original);
+                        }
                     }
                     self.read.eat(1);
                     match self.skip_space() {
@@ -2446,15 +2454,13 @@ where
                         let val_hit = if validate_utf8 {
                             let raw_key = self.parse_string_raw(strbuf)?;
                             let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
-                            tmpl_obj.get(&key).zip(key_values.get_mut(key))
+                            key_values.get_mut(key)
                         } else {
                             let key = self.parse_str(strbuf)?;
-                            tmpl_obj
-                                .get(&key.deref())
-                                .zip(key_values.get_mut(key.deref()))
+                            key_values.get_mut(key.deref())
                         };
                         self.parse_object_clo()?;
-                        if let Some((tmpl, val)) = val_hit {
+                        if let Some((Some(tmpl), val)) = val_hit {
                             self.enter_nested()?;
                             let result = self.get_by_schema_rec(tmpl, val, strbuf, validate_utf8);
                             self.leave_nested();
