@@ -2,9 +2,7 @@
 """Formal SMT (Z3) invariant proofs for sonic-rs bit-level, SIMD, and numeric kernels.
 
 Scope (honest bounded claims):
-  These proofs check manually transcribed mathematical models of six critical kernels
-  in sonic-rs (`Meta::pack_dom_node`, scalar `BitMask::before`, `NeonBits::before`,
-  `BitMask::clear_high_bits`, unsigned `Simd::gt`, and `decimal::compute_decimal_point`)
+  These proofs check hand-written models of metadata, SIMD, escaping and number parsing
   under the stated bounds. Miri separately checks the exercised Rust execution paths for
   undefined behavior in `.github/workflows/ci.yml`. Neither establishes universal runtime
   memory safety or automatically detects divergence between Rust and these models.
@@ -160,68 +158,46 @@ def prove_simd_unsigned_gt() -> None:
     prove("Simd::gt (u8) !(max_epu8(a, b) == b) <=> a >_u8 b", gt_mask == spec_mask)
 
 
+def clamp(v: z3.ArithRef, lo: int, hi: int) -> z3.ArithRef:
+    return z3.If(v < lo, lo, z3.If(v > hi, hi, v))
+
+
 def prove_decimal_point_cancellation() -> None:
-    """Prove `sonic-number/src/decimal.rs` compute_decimal_point exactness & clamping."""
-    # Model realistic slice lengths (up to 2^48, well above 2^31 boundary and any RAM size)
-    # and parser-bounded exp_num in 0..=655359 (max is 65535 * 10 + 9 before guard `exp_num < 0x10000`).
-    untrimmed = z3.Int("untrimmed_digits")
-    frac_len = z3.Int("frac_len")
-    exp_num = z3.Int("exp_num")
-    neg_exp = z3.Bool("neg_exp")
-
-    i32_min = -(1 << 31)
-    i32_max = (1 << 31) - 1
-    i64_min = -(1 << 63)
-    i64_max = (1 << 63) - 1
-    max_len = 1 << 48
-    max_exp = 65535 * 10 + 9
-
-    pre = z3.And(
-        untrimmed >= 0,
-        untrimmed <= max_len,
-        frac_len >= 0,
-        frac_len <= max_len,
-        exp_num >= 0,
-        exp_num <= max_exp,
-    )
-
-    def sat_i64(val: z3.ArithRef) -> z3.ArithRef:
-        return z3.If(val < i64_min, i64_min, z3.If(val > i64_max, i64_max, val))
-
-    # Model the exact two Rust i64 saturating steps + single i32 clamp.
-    dp_sub = sat_i64(untrimmed - frac_len)
-    dp_final = z3.If(neg_exp, sat_i64(dp_sub - exp_num), sat_i64(dp_sub + exp_num))
-    clamped = z3.If(dp_final < i32_min, i32_min, z3.If(dp_final > i32_max, i32_max, dp_final))
-
-    # Independent mathematical specification.
-    exact = untrimmed - frac_len + z3.If(neg_exp, -exp_num, exp_num)
-
-    # 1. Intermediate i64 arithmetic never saturates/overflows under `pre`.
+    """Model parse_decimal for nonzero significands and valid exponents."""
+    digits, frac, exp = z3.Ints("digits frac exp")
+    limit = (1 << 63) - 1
+    valid = z3.And(digits > 0, digits <= limit, frac >= 0, frac <= limit)
+    # decimal.rs subtracts the fractional length before adding untrimmed digits.
+    base = -frac + digits
     prove(
-        "decimal::compute_decimal_point i64 intermediates equal exact arithmetic",
-        z3.Implies(pre, dp_final == exact),
+        "decimal::parse_decimal base fits i64 before exponent cancellation",
+        z3.Implies(valid, z3.And(-limit <= base, base <= limit)),
     )
-
-    # 2. General clamping correctness across all inputs in `pre`.
+    # parse_exponent saturates after combining. At 10^19 and above,
+    # parse_long_exponent returns the signed limit without adding the base.
+    exact = base + exp
+    point = z3.If(exp >= 10**19, limit,
+                  z3.If(exp <= -(10**19), -limit - 1, clamp(exact, -limit - 1, limit)))
+    stored = clamp(point, -325, 310)
     prove(
-        "decimal::compute_decimal_point general clamp correctness",
-        z3.Implies(
-            pre,
-            z3.And(
-                z3.Implies(exact < i32_min, clamped == i32_min),
-                z3.Implies(exact > i32_max, clamped == i32_max),
-                z3.Implies(z3.And(exact >= i32_min, exact <= i32_max), clamped == exact),
-            ),
-        ),
+        "decimal::parse_decimal out-of-range values use the nearest sentinels",
+        z3.Implies(valid, z3.And(
+            z3.Implies(exact < -324, stored == -325),
+            z3.Implies(exact >= 310, stored == 310),
+        )),
     )
-
-    # 3. Concrete 2^31 cancellation regression boundary.
+    # Independent branch predicates from slow.rs (nonzero digits).
     prove(
-        "decimal::compute_decimal_point exact 2^31 cancellation (untrimmed = 2^31 + 1, frac = 2^31 -> 1)",
-        z3.Implies(
-            z3.And(untrimmed == (1 << 31) + 1, frac_len == (1 << 31), exp_num == 0),
-            clamped == 1,
-        ),
+        "decimal::parse_decimal preserves slow-path branches and interior points",
+        z3.Implies(valid, z3.And(
+            (stored < -324) == (exact < -324),
+            (stored >= 310) == (exact >= 310),
+            z3.Implies(z3.And(exact >= -324, exact < 310), stored == exact),
+        )),
+    )
+    prove(
+        "decimal::parse_decimal exact 2^31 cancellation",
+        z3.Implies(z3.And(digits == 2**31 + 1, frac == 2**31, exp == 0), stored == 1),
     )
 
 
@@ -253,7 +229,7 @@ def prove_swar_has_escape() -> None:
                 )
             )
         spec_hit = z3.Or(*spec_clauses)
-        prove(f"string::swar_has_escape_u{bits} exact equivalence across all 2^{bits} words", swar_hit == spec_hit)
+        prove(f"string::swar_escape_mask_u{bits} != 0 equivalence across all 2^{bits} words", swar_hit == spec_hit)
 
 
 def prove_exponent_cancellation() -> None:
@@ -267,9 +243,6 @@ def prove_exponent_cancellation() -> None:
     in_base = z3.And(b >= -i64_max, b <= i64_max)
     in_digit = z3.And(d >= 0, d <= 9)
     step = 10 * m + d
-
-    def clamp(v: z3.ArithRef, lo: int, hi: int) -> z3.ArithRef:
-        return z3.If(v < lo, lo, z3.If(v > hi, hi, v))
 
     def observe(v: z3.ArithRef) -> z3.ArithRef:
         return clamp(v, -343, 309)
@@ -302,10 +275,6 @@ def prove_exponent_cancellation() -> None:
     prove(
         "number::parse_long_exponent i64 clamp preserves all finite f64/f32 observable exponents",
         z3.Implies(in_base, observe(clamp(combined, i64_min, i64_max)) == observe(combined)),
-    )
-    prove(
-        "number::decimal::parse_decimal clamp(-325, 310) preserves slow-path range",
-        z3.Implies(in_base, clamp(clamp(combined, -325, 310), -325, 310) == clamp(combined, -325, 310)),
     )
 
 

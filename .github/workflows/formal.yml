@@ -5,6 +5,7 @@ on:
       - 'sonic-simd/**'
       - 'sonic-number/**'
       - 'src/value/node.rs'
+      - 'src/util/string.rs'
       - 'scripts/verification/**'
       - '.github/workflows/formal.yml'
   push:
@@ -14,6 +15,7 @@ on:
       - 'sonic-simd/**'
       - 'sonic-number/**'
       - 'src/value/node.rs'
+      - 'src/util/string.rs'
       - 'scripts/verification/**'
       - '.github/workflows/formal.yml'
   schedule:
