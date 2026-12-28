@@ -267,6 +267,10 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
     if match_digit!(data, *index, b'0') {
         *index += 1;
 
+        if is_digit!(data, *index) {
+            return Err(Error::InvalidNumber);
+        }
+
         if *index >= data.len() || !matches!(data[*index], b'.' | b'e' | b'E') {
             // view -0 as float number
             if negative {
@@ -368,7 +372,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
 
             // Handle overflow digits beyond 19
             while is_digit!(data, *index) {
-                exponent += 1;
+                exponent = exponent.saturating_add(1);
                 *index += 1;
                 trunc = true;
             }
@@ -487,6 +491,10 @@ pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f
     if match_digit!(data, *index, b'0') {
         *index += 1;
 
+        if is_digit!(data, *index) {
+            return Err(Error::InvalidNumber);
+        }
+
         if *index >= data.len() || !matches!(data[*index], b'.' | b'e' | b'E') {
             let zero = 0.0f32;
             return Ok(if negative { -zero } else { zero });
@@ -576,7 +584,7 @@ pub fn parse_float32(data: &[u8], index: &mut usize, negative: bool) -> Result<f
             digits_cnt = *index - digit_start;
 
             while is_digit!(data, *index) {
-                exponent += 1;
+                exponent = exponent.saturating_add(1);
                 *index += 1;
                 trunc = true;
             }
@@ -681,6 +689,10 @@ pub unsafe fn parse_number_unchecked(
     if match_digit_u!(data, *index, b'0') {
         *index += 1;
 
+        if is_digit_u!(data, *index) {
+            return Err(Error::InvalidNumber);
+        }
+
         if !match_digit_u!(data, *index, b'.' | b'e' | b'E') {
             // view -0 as float number
             if negative {
@@ -782,7 +794,7 @@ pub unsafe fn parse_number_unchecked(
 
             // Handle overflow digits beyond 19
             while is_digit_u!(data, *index) {
-                exponent += 1;
+                exponent = exponent.saturating_add(1);
                 *index += 1;
                 trunc = true;
             }
@@ -976,7 +988,7 @@ fn parse_floating_normal_fast(exp10: i32, man: u64) -> Option<u64> {
         (_, hi2) = lemire::full_multiplication(sig1, sig2_ext);
         // not need warring overflow here
         add = lo.wrapping_add(hi2);
-        if add + 1 > 1u64 {
+        if add.wrapping_add(1) > 1u64 {
             let carry = add < lo || add < hi2;
             hi += carry as u64;
             exact = true;
@@ -1324,5 +1336,26 @@ mod test {
         );
         test_parse_f32_finite_err("3.4028236e38");
         test_parse_f32_finite_err("1e39");
+    }
+
+    #[test]
+    fn test_reject_leading_zero_integers() {
+        let mut idx = 0;
+        assert!(matches!(
+            parse_number(b"01 ", &mut idx, false),
+            Err(crate::Error::InvalidNumber)
+        ));
+        let mut idx = 0;
+        assert!(matches!(
+            parse_float32(b"01 ", &mut idx, false),
+            Err(crate::Error::InvalidNumber)
+        ));
+        let mut padded = b"01".to_vec();
+        padded.extend_from_slice(&[b' '; 64]);
+        let mut idx = 0;
+        assert!(matches!(
+            unsafe { crate::parse_number_unchecked(&padded, &mut idx, false) },
+            Err(crate::Error::InvalidNumber)
+        ));
     }
 }

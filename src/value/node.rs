@@ -14,12 +14,11 @@ use std::{
 #[cfg(not(feature = "sort_keys"))]
 use ahash::AHashMap;
 use faststr::FastStr;
-use ref_cast::RefCast;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq};
 
 use super::{
     object::Pair,
-    shared::Shared,
+    shared::{Shared, SharedArena},
     tls_buffer::NodeBuf,
     value_trait::{JsonContainerTrait, JsonValueMutTrait},
     visitor::JsonVisitor,
@@ -35,68 +34,6 @@ use crate::{
     value::{array::Array, object::Object, value_trait::JsonValueTrait},
     JsonNumberTrait, JsonType, Number, RawNumber,
 };
-
-/// Inline memcpy for Value-sized (16-byte) chunks using AVX2 SIMD.
-/// Only compiled when AVX2 is available; non-AVX2 uses copy_nonoverlapping
-/// directly to preserve embedded pointer provenance (Miri compatibility).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-pub(super) unsafe fn inline_copy_values(
-    src: *const ManuallyDrop<Value>,
-    dst: *mut ManuallyDrop<Value>,
-    count: usize,
-) {
-    use core::arch::x86_64::*;
-    let mut s = src as *const u8;
-    let mut d = dst as *mut u8;
-    let blocks = count / 8;
-    for _ in 0..blocks {
-        let v0 = _mm256_loadu_si256(s as *const __m256i);
-        let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
-        let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
-        let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
-        _mm256_storeu_si256(d as *mut __m256i, v0);
-        _mm256_storeu_si256(d.add(32) as *mut __m256i, v1);
-        _mm256_storeu_si256(d.add(64) as *mut __m256i, v2);
-        _mm256_storeu_si256(d.add(96) as *mut __m256i, v3);
-        s = s.add(128);
-        d = d.add(128);
-    }
-    let rem = count & 7;
-    match rem >> 1 {
-        3 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            _mm256_storeu_si256(
-                d.add(32) as *mut __m256i,
-                _mm256_loadu_si256(s.add(32) as *const __m256i),
-            );
-            _mm256_storeu_si256(
-                d.add(64) as *mut __m256i,
-                _mm256_loadu_si256(s.add(64) as *const __m256i),
-            );
-            s = s.add(96);
-            d = d.add(96);
-        }
-        2 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            _mm256_storeu_si256(
-                d.add(32) as *mut __m256i,
-                _mm256_loadu_si256(s.add(32) as *const __m256i),
-            );
-            s = s.add(64);
-            d = d.add(64);
-        }
-        1 => {
-            _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-            s = s.add(32);
-            d = d.add(32);
-        }
-        _ => {}
-    }
-    if rem & 1 != 0 {
-        _mm_storeu_si128(d as *mut __m128i, _mm_loadu_si128(s as *const __m128i));
-    }
-}
 
 /// Represents any valid JSON value.
 ///
@@ -271,6 +208,7 @@ impl Meta {
 
     const IDX_MASK: u64 = ((1 << Self::LEN_OFFSET) - 1) & !Self::KIND_MASK;
     const LEN_OFFSET: u64 = 32;
+    const MAX_DOM_IDX: u32 = ((1u64 << (Self::LEN_OFFSET - Self::KIND_BITS)) - 1) as u32;
 }
 
 impl Meta {
@@ -286,9 +224,25 @@ impl Meta {
             ),
             "invalid kind value for pack_dom_node: {kind}"
         );
+        assert!(
+            idx <= Self::MAX_DOM_IDX,
+            "DOM node index {idx} exceeds 29-bit Meta capacity"
+        );
         let idx = idx as u64;
         let len = len as u64;
         let val = kind | (idx << Self::KIND_BITS) | (len << Self::LEN_OFFSET);
+        Self { val }
+    }
+
+    /// Pack a DOM node when the caller has already verified `kind` and `idx <= MAX_DOM_IDX`.
+    #[inline(always)]
+    fn pack_dom_node_prechecked(kind: u64, idx: u32, len: u32) -> Self {
+        debug_assert!(matches!(
+            kind,
+            Self::ARR_NODE | Self::OBJ_NODE | Self::STR_NODE | Self::RAWNUM_NODE
+        ));
+        debug_assert!(idx <= Self::MAX_DOM_IDX);
+        let val = kind | ((idx as u64) << Self::KIND_BITS) | ((len as u64) << Self::LEN_OFFSET);
         Self { val }
     }
 
@@ -316,8 +270,8 @@ impl Meta {
         let addr = ptr.expose_provenance();
         let wide_ptr = std::ptr::with_exposed_provenance::<Shared>(addr);
         unsafe { Arc::increment_strong_count(wide_ptr) };
-        // Store tagged pointer through the union ptr field — provenance preserved.
-        let tagged = ptr.map_addr(|a| a | Self::ROOT_NODE as usize);
+        // Store tagged pointer with full Arc allocation provenance.
+        let tagged = wide_ptr.map_addr(|a| a | Self::ROOT_NODE as usize);
         Self { ptr: tagged }
     }
 
@@ -646,17 +600,11 @@ impl Value {
         unsafe { (*meta).shared }
     }
 
-    fn unpack_shared(&self) -> &Shared {
+    fn unpack_shared(&self) -> *const Shared {
         assert!(self.is_node_kind());
-        unsafe {
-            let idx = self.meta.unpack_dom_node().idx;
-            let cur = self as *const _;
-            let shared: *const Shared = Self::forward_find_shared(cur, idx as usize);
-            // The shared pointer stored in MetaNode was written with full
-            // provenance from the Shared allocation, so it can be dereferenced
-            // directly.
-            &*shared
-        }
+        let idx = self.meta.unpack_dom_node().idx;
+        let cur = self as *const _;
+        Self::forward_find_shared(cur, idx as usize)
     }
 
     #[inline(always)]
@@ -938,7 +886,7 @@ impl JsonContainerTrait for Value {
     #[inline]
     fn as_array(&self) -> Option<&Self::ArrayType> {
         if self.is_array() {
-            Some(Self::ArrayType::ref_cast(self))
+            Some(unsafe { Self::ArrayType::from_value_ref(self) })
         } else {
             None
         }
@@ -947,7 +895,7 @@ impl JsonContainerTrait for Value {
     #[inline]
     fn as_object(&self) -> Option<&Self::ObjectType> {
         if self.is_object() {
-            Some(Self::ObjectType::ref_cast(self))
+            Some(unsafe { Self::ObjectType::from_value_ref(self) })
         } else {
             None
         }
@@ -963,7 +911,7 @@ impl JsonValueMutTrait for Value {
     fn as_object_mut(&mut self) -> Option<&mut Self::ObjectType> {
         if self.is_object() {
             self.to_mut();
-            Some(Self::ObjectType::ref_cast_mut(self))
+            Some(unsafe { Self::ObjectType::from_value_mut(self) })
         } else {
             None
         }
@@ -973,7 +921,7 @@ impl JsonValueMutTrait for Value {
     fn as_array_mut(&mut self) -> Option<&mut Self::ArrayType> {
         if self.is_array() {
             self.to_mut();
-            Some(Self::ArrayType::ref_cast_mut(self))
+            Some(unsafe { Self::ArrayType::from_value_mut(self) })
         } else {
             None
         }
@@ -1176,9 +1124,21 @@ impl Value {
         }
     }
 
-    #[doc(hidden)]
+    #[allow(dead_code)]
     #[inline]
-    pub fn pack_str(kind: u64, idx: usize, val: &str) -> Self {
+    pub(crate) fn pack_str(kind: u64, idx: usize, val: &str) -> Self {
+        assert!(
+            matches!(kind, Meta::STR_NODE | Meta::RAWNUM_NODE),
+            "invalid string kind for pack_str: {kind}"
+        );
+        assert!(
+            idx <= Meta::MAX_DOM_IDX as usize,
+            "DOM node index {idx} exceeds 29-bit Meta capacity"
+        );
+        assert!(
+            val.len() <= u32::MAX as usize,
+            "string length exceeds u32::MAX"
+        );
         let node_idx = idx as u32;
         // we check the json length when parsing, so val.len() should always be less than u32::MAX
         Value {
@@ -1243,9 +1203,21 @@ impl Value {
         }
     }
 
-    #[doc(hidden)]
+    #[allow(dead_code)]
     #[inline]
-    pub fn copy_str_in(kind: u64, val: &str, idx: usize, shared: &mut Shared) -> Self {
+    pub(crate) fn copy_str_in(kind: u64, val: &str, idx: usize, shared: &mut Shared) -> Self {
+        assert!(
+            matches!(kind, Meta::STR_NODE | Meta::RAWNUM_NODE),
+            "invalid string kind for copy_str_in: {kind}"
+        );
+        assert!(
+            idx <= Meta::MAX_DOM_IDX as usize,
+            "DOM node index {idx} exceeds 29-bit Meta capacity"
+        );
+        assert!(
+            val.len() <= u32::MAX as usize,
+            "string length exceeds u32::MAX"
+        );
         let str = shared.get_alloc().alloc_str(val);
         let node_idx = idx as u32;
         // we check the json length when parsing, so val.len() should always be less than u32::MAX
@@ -1459,6 +1431,12 @@ impl Value {
 
     #[inline(never)]
     pub(crate) fn parse_with_padding(&mut self, json: &[u8], cfg: DeserializeCfg) -> Result<usize> {
+        if json.len() > u32::MAX as usize {
+            return Err(crate::error::make_error(format!(
+                "Only support JSON less than 4 GB, the input JSON is too large here, len is {}",
+                json.len()
+            )));
+        }
         // allocate the padding buffer for the input json
         let mut shared = Arc::new(Shared::default());
         // Expose Arc allocation provenance (header + data) so that
@@ -1471,48 +1449,75 @@ impl Value {
         buffer.extend_from_slice(&[0; 61]);
 
         let smut = Arc::get_mut(&mut shared).unwrap();
-        let slice = PaddedSliceRead::new(buffer.as_mut_slice(), json);
-        let mut parser = Parser::new(slice).with_config(cfg);
-        let mut vis = DocumentVisitor::new(json.len(), smut);
-        parser.parse_dom(&mut vis, None)?;
-        let idx = parser.read.index();
+        // Store `buffer` inside `Shared` BEFORE creating `PaddedSliceRead` and
+        // `DocumentVisitor`, so `Shared.json` is never mutated after `DocumentVisitor`
+        // captures `shared` (satisfies both Stacked Borrows and Tree Borrows).
+        smut.set_json(buffer);
+        let (buf_ptr, buf_len) = {
+            let s = smut.json_mut_slice();
+            (s.as_mut_ptr(), s.len())
+        };
+        // SAFETY: `shared.json` is not resized, moved, or dropped while `parser` lives,
+        // and its heap buffer is a distinct allocation from `Shared` / `Bump`.
+        // `shared` is uniquely owned here, so `DocumentVisitor` has exclusive write access to
+        // `alloc`.
+        let (idx, root) = {
+            let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len) };
+            let slice = PaddedSliceRead::new(buf_slice, json);
+            let mut parser = Parser::new(slice).with_config(cfg);
+            let mut vis = unsafe { DocumentVisitor::new(json.len(), &shared) };
+            parser.parse_dom(&mut vis, None)?;
+            let idx = parser.read.index();
+            if idx > json.len() {
+                return Err(parser.error(crate::error::ErrorCode::EofWhileParsing));
+            }
+            (idx, vis.root)
+        };
 
         // NOTE: root node should is the first node
-        *self = unsafe { vis.root.as_ref().clone() };
-        smut.set_json(buffer);
+        *self = unsafe { root.as_ref().clone() };
         Ok(idx)
     }
 
     #[inline(never)]
     pub(crate) fn parse_without_padding<'de, R: Reader<'de>>(
         &mut self,
-        shared: &mut Shared,
+        arena: &mut SharedArena,
         strbuf: &mut Vec<u8>,
         parser: &mut Parser<R>,
     ) -> Result<()> {
         let remain_len = parser.read.remain();
-        let mut vis = DocumentVisitor::new(remain_len, shared);
+        // SAFETY: `&mut SharedArena` guarantees unique, non-reentrant write access to
+        // `Shared.alloc` for the lifetime of `vis`, without ever forming `&mut Shared`.
+        let mut vis = unsafe { DocumentVisitor::new(remain_len, arena.as_shared()) };
         parser.parse_dom(&mut vis, Some(strbuf))?;
-        *self = unsafe { vis.root.as_ref().clone() };
+        let root = vis.root;
+        drop(vis);
+        *self = unsafe { root.as_ref().clone() };
         Ok(())
     }
 }
 
 pub(crate) struct DocumentVisitor<'a> {
-    pub(crate) shared: *mut Shared,
+    pub(crate) shared: *const Shared,
     pub(crate) nodes: NodeBuf,
     pub(crate) parent: usize,
     pub(crate) nodes_start: usize,
     pub(crate) root: NonNull<Value>,
-    _marker: std::marker::PhantomData<&'a mut Shared>,
+    _marker: std::marker::PhantomData<&'a Shared>,
 }
 
 impl<'a> DocumentVisitor<'a> {
-    fn new(json_len: usize, shared: &'a mut Shared) -> Self {
+    /// # Safety
+    /// Caller must hold exclusive (single-threaded, non-reentrant) write access to `shared.alloc`
+    /// for the entire lifetime `'a` of the returned `DocumentVisitor`.
+    unsafe fn new(json_len: usize, shared: &'a Shared) -> Self {
+        // `NodeBuf::push` grows dynamically on cold paths (e.g. deeply nested truncated inputs),
+        // so we can keep the initial reservation tight for small documents.
         let max_len = (json_len / 2) + 2;
         let nodes = NodeBuf::with_capacity(max_len);
-        let shared = shared as *mut Shared;
-        (shared as *const Shared).expose_provenance();
+        let shared = shared as *const Shared;
+        shared.expose_provenance();
         DocumentVisitor {
             shared,
             nodes,
@@ -1537,12 +1542,25 @@ impl<'a> DocumentVisitor<'a> {
 #[repr(C)]
 struct MetaNode {
     shared: *const Shared,
+    // 32-bit x86 aligns `u64` to 4, so without this the struct is 12 bytes.
+    // Pad explicitly instead of raising the alignment: a MetaNode is also
+    // written and read through pointers into `Value` arrays.
+    #[cfg(target_pointer_width = "32")]
+    _pad: u32,
     canary: u64,
 }
+
+#[repr(C)]
+struct RootSlot(MetaNode, Value);
 
 const _: () = assert!(
     std::mem::size_of::<MetaNode>() == std::mem::size_of::<Value>(),
     "MetaNode and Value must have the same size for transmute safety"
+);
+
+const _: () = assert!(
+    std::mem::align_of::<MetaNode>() <= std::mem::align_of::<Value>(),
+    "MetaNode is accessed through pointers into Value arrays"
 );
 
 impl MetaNode {
@@ -1550,6 +1568,8 @@ impl MetaNode {
         let canary = b"SONICRS\0";
         MetaNode {
             shared,
+            #[cfg(target_pointer_width = "32")]
+            _pad: 0,
             canary: u64::from_ne_bytes(*canary),
         }
     }
@@ -1590,21 +1610,24 @@ impl<'a> DocumentVisitor<'a> {
             let children_count = self.nodes_len() - (parent + 1);
             let real_count = children_count + Value::HEAD_NODE_COUNT;
             let layout = Layout::array::<Value>(real_count).unwrap();
-            let hdr = (*self.shared).get_alloc().alloc_layout(layout).as_ptr()
-                as *mut ManuallyDrop<Value>;
+            let hdr = (*self.shared)
+                .alloc_unchecked()
+                .alloc_layout(layout)
+                .as_ptr() as *mut ManuallyDrop<Value>;
 
             (hdr as *const ManuallyDrop<Value>).expose_provenance();
 
             let elems = hdr.add(Value::HEAD_NODE_COUNT);
             self.nodes.copy_to(parent + 1, elems, children_count);
 
-            let meta = &mut *(hdr as *mut MetaNode);
-            meta.shared = self.shared as *const _;
-            meta.canary = u64::from_ne_bytes(*b"SONICRS\0");
+            (hdr as *mut MetaNode).write(MetaNode::new(self.shared));
 
-            let idx = (parent - self.parent) as u32;
+            let idx = parent - self.parent;
+            if idx > Meta::MAX_DOM_IDX as usize || len > u32::MAX as usize {
+                return false;
+            }
             let container = self.nodes.node_mut(parent);
-            container.meta = Meta::pack_dom_node(kind, idx, len as u32);
+            container.meta = Meta::pack_dom_node_prechecked(kind, idx as u32, len as u32);
             container.data.arr_elems = NonNull::new_unchecked(elems as *mut _);
             self.nodes.truncate(parent + 1);
         }
@@ -1614,13 +1637,13 @@ impl<'a> DocumentVisitor<'a> {
     fn visit_root(&mut self) {
         // should alloc root node in the bump allocator
         let start = self.nodes_start;
-        let ptr = self.shared as *const Shared;
-        let tuple_ref =
-            unsafe { (*self.shared).get_alloc() }.alloc((MetaNode::new(ptr), Value::default()));
+        let ptr = self.shared;
+        let tuple_ref = unsafe { (*self.shared).alloc_unchecked() }
+            .alloc(RootSlot(MetaNode::new(ptr), Value::default()));
 
-        // Expose provenance of the full (MetaNode, Value) allocation so that
+        // Expose provenance of the full RootSlot(MetaNode, Value) allocation so that
         // forward_find_shared can navigate back to MetaNode via with_exposed_provenance.
-        (tuple_ref as *const (MetaNode, Value)).expose_provenance();
+        (tuple_ref as *const RootSlot).expose_provenance();
 
         // Copy source node to root using ptr::copy to preserve pointer provenance
         // in the Data union. Copying through data.uval (u64) would strip provenance.
@@ -1630,8 +1653,7 @@ impl<'a> DocumentVisitor<'a> {
         self.root = unsafe { NonNull::new_unchecked(dst) };
     }
 
-    /// Push a node. Production: pointer advancement (avoids STLF stalls).
-    /// Miri: Vec::push (preserves provenance).
+    /// Push a node via the unified, Miri-verified `NodeBuf` pointer path.
     #[inline(always)]
     fn push_node(&mut self, node: Value) -> bool {
         self.push_raw(ManuallyDrop::new(node))
@@ -1648,13 +1670,22 @@ impl<'a> DocumentVisitor<'a> {
     fn push_raw(&mut self, val: ManuallyDrop<Value>) -> bool {
         self.nodes.push(val)
     }
+
+    #[inline(always)]
+    fn pack_str_prechecked(kind: u64, idx: u32, s: &str) -> Value {
+        Value {
+            meta: Meta::pack_dom_node_prechecked(kind, idx, s.len() as u32),
+            data: Data {
+                dom_str: unsafe { NonNull::new_unchecked(s.as_ptr() as *mut _) },
+            },
+        }
+    }
 }
 
 impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
     #[inline(always)]
     fn visit_dom_start(&mut self) -> bool {
-        let shared = self.shared as *const Shared;
-        self.push_meta(MetaNode::new(shared));
+        self.push_meta(MetaNode::new(self.shared));
         self.nodes_start = self.nodes_len();
         assert_eq!(self.nodes_len(), 1);
         true
@@ -1674,14 +1705,24 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
     #[inline(always)]
     fn visit_raw_number(&mut self, val: &str) -> bool {
         let idx = self.index();
-        let node = Value::copy_str_in(Meta::RAWNUM_NODE, val, idx, unsafe { &mut *self.shared });
-        self.push_node(node)
+        if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
+            return false;
+        }
+        let s = unsafe { (*self.shared).alloc_unchecked() }.alloc_str(val);
+        self.push_node(Self::pack_str_prechecked(Meta::RAWNUM_NODE, idx as u32, s))
     }
 
     #[inline(always)]
     fn visit_borrowed_raw_number(&mut self, val: &str) -> bool {
         let idx = self.index();
-        self.push_node(Value::pack_str(Meta::RAWNUM_NODE, idx, val))
+        if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
+            return false;
+        }
+        self.push_node(Self::pack_str_prechecked(
+            Meta::RAWNUM_NODE,
+            idx as u32,
+            val,
+        ))
     }
 
     #[inline(always)]
@@ -1723,14 +1764,20 @@ impl<'de, 'a> JsonVisitor<'de> for DocumentVisitor<'a> {
     #[inline(always)]
     fn visit_str(&mut self, val: &str) -> bool {
         let idx = self.index();
-        let node = Value::copy_str_in(Meta::STR_NODE, val, idx, unsafe { &mut *self.shared });
-        self.push_node(node)
+        if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
+            return false;
+        }
+        let s = unsafe { (*self.shared).alloc_unchecked() }.alloc_str(val);
+        self.push_node(Self::pack_str_prechecked(Meta::STR_NODE, idx as u32, s))
     }
 
     #[inline(always)]
     fn visit_borrowed_str(&mut self, val: &'de str) -> bool {
         let idx = self.index();
-        self.push_node(Value::pack_str(Meta::STR_NODE, idx, val))
+        if idx > Meta::MAX_DOM_IDX as usize || val.len() > u32::MAX as usize {
+            return false;
+        }
+        self.push_node(Self::pack_str_prechecked(Meta::STR_NODE, idx as u32, val))
     }
 
     #[inline(always)]
@@ -1883,11 +1930,18 @@ mod test {
             );
         }
 
-        /// Debug builds use about 75 KB of stack per nested object, so the maximum depth needs
-        /// about 19 MB.
+        /// The maximum depth must fit a small stack in debug builds too (it needed about 19 MB
+        /// before the scalar helpers were kept out of line), independent of RUST_MIN_STACK.
         fn with_stack(f: impl FnOnce() + Send + 'static) {
             std::thread::Builder::new()
-                .stack_size(64 * 1024 * 1024)
+                // Named after the test, so an overflow report says which one.
+                .name(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("depth_limit")
+                        .into(),
+                )
+                .stack_size(4 * 1024 * 1024)
                 .spawn(f)
                 .unwrap()
                 .join()
@@ -2405,4 +2459,48 @@ mod test {
         let err = crate::from_str::<Value>(json).unwrap_err();
         assert_eq!(err.line(), 4);
     }
+
+    #[test]
+    #[should_panic(expected = "invalid string kind for copy_str_in")]
+    fn test_copy_str_in_rejects_non_string_kind() {
+        let mut shared = Shared::default();
+        let _ = Value::copy_str_in(Meta::ARR_NODE, "", 0, &mut shared);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid string kind for pack_str")]
+    fn test_pack_str_rejects_non_string_kind() {
+        let _ = Value::pack_str(Meta::OBJ_NODE, 0, "");
+    }
+
+    #[test]
+    #[should_panic(expected = "29-bit Meta capacity")]
+    fn test_pack_str_rejects_idx_above_29_bits() {
+        let _ = Value::pack_str(Meta::STR_NODE, 1usize << 29, "a");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "29-bit Meta capacity")]
+    fn test_pack_str_rejects_idx_above_32_bits_without_truncation() {
+        let _ = Value::pack_str(Meta::STR_NODE, 1usize << 32, "a");
+    }
+}
+
+#[cfg(doctest)]
+mod dom_str_visibility_doctests {
+    /// ```compile_fail,E0624
+    /// use sonic_rs::value::shared::Shared;
+    /// use sonic_rs::Value;
+    ///
+    /// let mut shared = Shared::default();
+    /// let _ = Value::copy_str_in(2, "", 0, &mut shared);
+    /// ```
+    ///
+    /// ```compile_fail,E0624
+    /// use sonic_rs::Value;
+    ///
+    /// let _ = Value::pack_str(2, 0, "");
+    /// ```
+    struct _DomStrConstructorsAreCratePrivate;
 }

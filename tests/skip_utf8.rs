@@ -58,3 +58,16 @@ fn lossy_document_accepts_ignored_invalid_utf8() {
     let (_, id) = from_slice::<(IgnoredAny, u32)>(b"[\"\x80\",7]").unwrap();
     assert_eq!(id, 7);
 }
+
+#[test]
+fn repeated_lossy_fields_stop_at_the_next_invalid_byte() {
+    let mut input = Vec::from(&b"["[..]);
+    for _ in 0..4096 {
+        input.extend_from_slice(b"\"\xff\",");
+    }
+    input.extend_from_slice(b"0] \"\x80\"");
+    let mut de = Deserializer::from_slice(&input).utf8_lossy();
+    let values = de.deserialize::<Vec<IgnoredAny>>().unwrap();
+    assert_eq!(values.len(), 4097);
+    assert!(de.deserialize::<LazyValue<'_>>().is_err());
+}

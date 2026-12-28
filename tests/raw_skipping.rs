@@ -41,6 +41,49 @@ fn deeply_nested_raw_and_ignored_values_use_the_normal_test_stack() {
 }
 
 #[test]
+fn mixed_nesting_across_skip_stack_words_matches_serde() {
+    // Arrays and objects in an irregular order, each followed by a sibling, so a container
+    // taken from the wrong level of the skip stack fails to parse or closes with the wrong
+    // bracket. The depths straddle the 64th and 127th container, where the stack spills a word.
+    let brackets = |level: usize| {
+        if (level.wrapping_mul(0x9E37_79B9) >> 13) & 1 == 1 {
+            (r#"{"a":"#, r#","b":1}"#)
+        } else {
+            ("[", ",1]")
+        }
+    };
+    for depth in (62..=67).chain(126..=131) {
+        let opens = (0..depth).map(|level| brackets(level).0);
+        let closes = (0..depth).rev().map(|level| brackets(level).1);
+        let token: String = opens.chain(["0"]).chain(closes).collect();
+        let frame = format!(r#"{{"id":"ok","data":{token},"tail":7}}"#);
+        compare(&frame);
+        for (at, closer) in frame.bytes().enumerate() {
+            if closer == b']' || closer == b'}' {
+                let mut swapped = frame.clone().into_bytes();
+                swapped[at] = if closer == b']' { b'}' } else { b']' };
+                compare(std::str::from_utf8(&swapped).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_separator_is_reported_for_the_innermost_container() {
+    for (raw, expected) in [
+        ("[1 2]", "',' or a ']'"),
+        (r#"{"a":1 2}"#, "',' or a '}'"),
+        (r#"{"a":[1 2]}"#, "',' or a ']'"),
+        (r#"[{"a":1 2}]"#, "',' or a '}'"),
+    ] {
+        let error = json::from_str::<LazyValue<'_>>(raw)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{raw}: {error}");
+    }
+}
+
+#[test]
 fn shallow_get_many_skips_deeply_nested_unrelated_values() {
     let mut tree = json::PointerTree::new();
     tree.add_path(["wanted"]);

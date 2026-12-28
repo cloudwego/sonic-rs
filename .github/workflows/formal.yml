@@ -1,0 +1,41 @@
+name: 'Formal Verification'
+on:
+  pull_request:
+    paths:
+      - 'sonic-simd/**'
+      - 'sonic-number/**'
+      - 'src/value/node.rs'
+      - 'src/util/string.rs'
+      - 'scripts/verification/**'
+      - '.github/workflows/formal.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'sonic-simd/**'
+      - 'sonic-number/**'
+      - 'src/value/node.rs'
+      - 'src/util/string.rs'
+      - 'scripts/verification/**'
+      - '.github/workflows/formal.yml'
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  z3-invariants:
+    name: Z3 bit-level & numeric invariant proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install z3-solver
+        run: python3 -m pip install --no-cache-dir "z3-solver==4.13.4.0"
+      - name: Run Z3 formal invariant proofs
+        run: python3 scripts/verification/verify_invariants.py
