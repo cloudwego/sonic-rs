@@ -1826,7 +1826,7 @@ impl Serialize for Value {
                 seq.end()
             }
             ValueRefInner::EmptyArray => serializer.serialize_seq(None)?.end(),
-            ValueRefInner::EmptyObject => serializer.serialize_map(None)?.end(),
+            ValueRefInner::EmptyObject => serializer.serialize_map(Some(0))?.end(),
             ValueRefInner::Object(o) => {
                 #[cfg(feature = "sort_keys")]
                 {
