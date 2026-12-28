@@ -86,6 +86,7 @@ impl Simd for Simd128i {
     }
 }
 
+#[cfg(target_endian = "little")]
 pub(crate) const BIT_MASK_TAB: [u8; 16] = [
     0x01u8, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80,
 ];
@@ -147,33 +148,84 @@ impl core::ops::BitOrAssign<Mask128> for Mask128 {
     }
 }
 
+#[cfg(target_endian = "big")]
+#[inline(always)]
+unsafe fn mask16(v: uint8x16_t) -> u16 {
+    // Store in input order before packing. A scalar byte swap cannot
+    // recover lane order after the pairwise reductions on big-endian NEON.
+    let mut bytes = [0u8; 16];
+    vst1q_u8(bytes.as_mut_ptr(), v);
+    let mut bits = 0u16;
+    for (i, byte) in bytes.iter().enumerate() {
+        bits |= u16::from(byte >> 7) << i;
+    }
+    bits
+}
+
 #[inline(always)]
 pub unsafe fn to_bitmask64(v0: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t, v3: uint8x16_t) -> u64 {
-    let bit_mask = core::mem::transmute::<[u8; 16], uint8x16_t>(BIT_MASK_TAB);
+    #[cfg(target_endian = "big")]
+    {
+        u64::from(mask16(v0))
+            | (u64::from(mask16(v1)) << 16)
+            | (u64::from(mask16(v2)) << 32)
+            | (u64::from(mask16(v3)) << 48)
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let bit_mask = core::mem::transmute::<[u8; 16], uint8x16_t>(BIT_MASK_TAB);
 
-    let t0 = vandq_u8(v0, bit_mask);
-    let t1 = vandq_u8(v1, bit_mask);
-    let t2 = vandq_u8(v2, bit_mask);
-    let t3 = vandq_u8(v3, bit_mask);
+        let t0 = vandq_u8(v0, bit_mask);
+        let t1 = vandq_u8(v1, bit_mask);
+        let t2 = vandq_u8(v2, bit_mask);
+        let t3 = vandq_u8(v3, bit_mask);
 
-    let pair0 = vpaddq_u8(t0, t1);
-    let pair1 = vpaddq_u8(t2, t3);
-    let quad = vpaddq_u8(pair0, pair1);
-    let octa = vpaddq_u8(quad, quad);
+        let pair0 = vpaddq_u8(t0, t1);
+        let pair1 = vpaddq_u8(t2, t3);
+        let quad = vpaddq_u8(pair0, pair1);
+        let octa = vpaddq_u8(quad, quad);
 
-    vgetq_lane_u64(vreinterpretq_u64_u8(octa), 0).to_le()
+        vgetq_lane_u64(vreinterpretq_u64_u8(octa), 0)
+    }
 }
 
 #[inline(always)]
 pub(crate) unsafe fn to_bitmask32(v0: uint8x16_t, v1: uint8x16_t) -> u32 {
-    let bit_mask = core::mem::transmute::<[u8; 16], uint8x16_t>(BIT_MASK_TAB);
+    #[cfg(target_endian = "big")]
+    {
+        u32::from(mask16(v0)) | (u32::from(mask16(v1)) << 16)
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let bit_mask = core::mem::transmute::<[u8; 16], uint8x16_t>(BIT_MASK_TAB);
 
-    let t0 = vandq_u8(v0, bit_mask);
-    let t1 = vandq_u8(v1, bit_mask);
+        let t0 = vandq_u8(v0, bit_mask);
+        let t1 = vandq_u8(v1, bit_mask);
 
-    let pair = vpaddq_u8(t0, t1);
-    let quad = vpaddq_u8(pair, pair);
-    let octa = vpaddq_u8(quad, quad);
+        let pair = vpaddq_u8(t0, t1);
+        let quad = vpaddq_u8(pair, pair);
+        let octa = vpaddq_u8(quad, quad);
 
-    vgetq_lane_u32(vreinterpretq_u32_u8(octa), 0).to_le()
+        vgetq_lane_u32(vreinterpretq_u32_u8(octa), 0)
+    }
+}
+
+#[test]
+fn bitmasks_follow_input_order() {
+    for expected in (0..64)
+        .map(|i| 1u64 << i)
+        .chain([0, u64::MAX, 0x0123_4567_89ab_cdef])
+    {
+        let input: [u8; 64] =
+            core::array::from_fn(|i| if expected & (1 << i) == 0 { 0 } else { 255 });
+        unsafe {
+            let p = input.as_ptr();
+            let a = vld1q_u8(p);
+            let b = vld1q_u8(p.add(16));
+            let c = vld1q_u8(p.add(32));
+            let d = vld1q_u8(p.add(48));
+            assert_eq!(to_bitmask32(a, b), expected as u32);
+            assert_eq!(to_bitmask64(a, b, c, d), expected);
+        }
+    }
 }
