@@ -800,14 +800,8 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
         }
         if name == crate::lazyvalue::OWNED_LAZY_VALUE_TOKEN {
             let s = crate::to_string(self)?;
-            let olv = std::mem::ManuallyDrop::new(crate::from_str::<crate::OwnedLazyValue>(&s)?);
-            return unsafe {
-                let binary = &*std::ptr::slice_from_raw_parts(
-                    &*olv as *const crate::OwnedLazyValue as *const u8,
-                    std::mem::size_of::<crate::OwnedLazyValue>(),
-                );
-                visitor.visit_bytes(binary)
-            };
+            let owned = crate::from_str::<crate::OwnedLazyValue>(&s)?;
+            return hand_off::hand_off(owned, visitor);
         }
         visitor.visit_newtype_struct(self)
     }
