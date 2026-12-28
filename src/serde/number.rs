@@ -323,11 +323,22 @@ impl<'de, 'a> Deserializer<'de> for &'a Number {
     }
 }
 
+/// # Panics
+///
+/// Panics for NaN and infinite floats. Use [`Number::from_f64`] for
+/// floating-point inputs that may be non-finite.
 impl From<ParserNumber> for Number {
     fn from(value: ParserNumber) -> Self {
         let n = match value {
-            ParserNumber::Float(f) => N::Float(f),
+            ParserNumber::Float(f) => {
+                assert!(
+                    f.is_finite(),
+                    "Number::from(ParserNumber): float must be finite"
+                );
+                N::Float(f)
+            }
             ParserNumber::Unsigned(u) => N::PosInt(u),
+            ParserNumber::Signed(i) if i >= 0 => N::PosInt(i as u64),
             ParserNumber::Signed(i) => N::NegInt(i),
         };
         Number { n }

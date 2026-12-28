@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Debug, str::FromStr};
+use std::{borrow::Cow, str::FromStr};
 
 use faststr::FastStr;
 
@@ -465,9 +465,7 @@ impl<'a, T: Clone + Into<Value> + 'a> Extend<&'a T> for Array {
     }
 }
 
-impl<'a, K: AsRef<str> + ?Sized, V: Clone + Debug + Into<Value> + 'a> Extend<(&'a K, &'a V)>
-    for Object
-{
+impl<'a, K: AsRef<str> + ?Sized, V: Clone + Into<Value> + 'a> Extend<(&'a K, &'a V)> for Object {
     /// Extend a `Object` with the contents of an iterator.
     ///
     /// # Examples

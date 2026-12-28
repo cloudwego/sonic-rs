@@ -14,6 +14,7 @@ use crate::{
     reader::Reader,
     serde::{hand_off, number::N, tri},
     value::{node::Value, Array, Object},
+    JsonValueTrait,
 };
 
 /// Interpret a `sonic_rs::Value` as an instance of type `T`.
@@ -106,6 +107,81 @@ impl<'de> Visitor<'de> for ValueVisitor {
     {
         deserializer.deserialize_any(ValueBuilder)
     }
+
+    // Many deserializers (serde's `de::value::*`, `IntoDeserializer`, `MapAccessDeserializer`)
+    // forward `deserialize_newtype_struct` to `deserialize_any`, so this visitor sees the parts
+    // of the value directly: build it from them, as `ValueBuilder` does. `visit_bytes` is not
+    // forwarded: it is the hand-off above.
+
+    fn visit_bool<E>(self, v: bool) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_bool(v)
+    }
+
+    fn visit_i64<E>(self, v: i64) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_i64(v)
+    }
+
+    fn visit_u64<E>(self, v: u64) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_u64(v)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_f64(v)
+    }
+
+    fn visit_str<E>(self, v: &str) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_str(v)
+    }
+
+    fn visit_unit<E>(self) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_unit()
+    }
+
+    fn visit_none<E>(self) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_none()
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> StdResult<Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        ValueBuilder.visit_some(deserializer)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> StdResult<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        ValueBuilder.visit_seq(seq)
+    }
+
+    fn visit_map<A>(self, map: A) -> StdResult<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        ValueBuilder.visit_map(map)
+    }
 }
 
 /// Builds a `Value` from any self-describing deserializer, as `serde_json::Value` does. Unlike
@@ -177,7 +253,7 @@ impl<'de> Visitor<'de> for ValueBuilder {
     where
         A: SeqAccess<'de>,
     {
-        let mut array = Array::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut array = Array::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
         while let Some(item) = seq.next_element_seed(ValueBuilder)? {
             array.push(item);
         }
@@ -188,7 +264,7 @@ impl<'de> Visitor<'de> for ValueBuilder {
     where
         A: MapAccess<'de>,
     {
-        let mut object = Object::with_capacity(map.size_hint().unwrap_or(0));
+        let mut object = Object::with_capacity(map.size_hint().unwrap_or(0).min(4096));
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(ValueBuilder)?;
             object.insert(&key, value);
@@ -326,8 +402,7 @@ impl<'de> serde::Deserializer<'de> for MapKeyDeserializer<'de> {
     deserialize_numeric_key!(deserialize_u16);
     deserialize_numeric_key!(deserialize_u32);
     deserialize_numeric_key!(deserialize_u64);
-    // TODO: impl parsing f32
-    deserialize_numeric_key!(deserialize_f32);
+    deserialize_numeric_key!(deserialize_f32, deserialize_f32);
     deserialize_numeric_key!(deserialize_f64);
     deserialize_numeric_key!(deserialize_i128, deserialize_i128);
     deserialize_numeric_key!(deserialize_u128, deserialize_u128);
@@ -523,13 +598,7 @@ impl<'de> VariantAccess<'de> for VariantRefDeserializer<'de> {
         V: Visitor<'de>,
     {
         match self.value.map(|v| v.as_ref()) {
-            Some(ValueRef::Array(v)) => {
-                if v.is_empty() {
-                    visitor.visit_unit()
-                } else {
-                    visit_array_ref(v, visitor)
-                }
-            }
+            Some(ValueRef::Array(v)) => visit_array_ref(v, visitor),
             Some(other) => Err(serde::de::Error::invalid_type(
                 other.unexpected(),
                 &"tuple variant",
@@ -580,6 +649,18 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
     where
         V: Visitor<'de>,
     {
+        if let Some(rn) = self.as_raw_number() {
+            let s = rn.as_str();
+            let bytes = s.as_bytes();
+            let neg = bytes.first() == Some(&b'-');
+            let mut idx = usize::from(neg);
+            match sonic_number::parse_number(bytes, &mut idx, neg) {
+                Ok(sonic_number::ParserNumber::Signed(v)) => return visitor.visit_i64(v),
+                Ok(sonic_number::ParserNumber::Unsigned(v)) => return visitor.visit_u64(v),
+                Ok(sonic_number::ParserNumber::Float(v)) => return visitor.visit_f64(v),
+                Err(_) => return Err(Error::syntax(ErrorCode::FloatMustBeFinite, bytes, idx)),
+            }
+        }
         match self.as_ref() {
             ValueRef::Null => visitor.visit_unit(),
             ValueRef::Bool(v) => visitor.visit_bool(v),
@@ -594,12 +675,44 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
     deserialize_number!(deserialize_i16);
     deserialize_number!(deserialize_i32);
     deserialize_number!(deserialize_i64);
-    deserialize_number!(deserialize_i128);
+    fn deserialize_i128<V>(self, visitor: V) -> Result<V::Value, Error>
+    where
+        V: Visitor<'de>,
+    {
+        if let Some(rn) = self.as_raw_number() {
+            let s = rn.as_str();
+            if s != "-0" {
+                if let Ok(v) = s.parse::<i128>() {
+                    return visitor.visit_i128(v);
+                }
+            }
+            return Err(Error::syntax(ErrorCode::NumberOutOfRange, s.as_bytes(), 0));
+        }
+        match self.as_ref() {
+            ValueRef::Number(n) => n.deserialize_i128(visitor),
+            other => Err(serde::de::Error::invalid_type(other.unexpected(), &visitor)),
+        }
+    }
     deserialize_number!(deserialize_u8);
     deserialize_number!(deserialize_u16);
     deserialize_number!(deserialize_u32);
     deserialize_number!(deserialize_u64);
-    deserialize_number!(deserialize_u128);
+    fn deserialize_u128<V>(self, visitor: V) -> Result<V::Value, Error>
+    where
+        V: Visitor<'de>,
+    {
+        if let Some(rn) = self.as_raw_number() {
+            let s = rn.as_str();
+            if let Ok(v) = s.parse::<u128>() {
+                return visitor.visit_u128(v);
+            }
+            return Err(Error::syntax(ErrorCode::NumberOutOfRange, s.as_bytes(), 0));
+        }
+        match self.as_ref() {
+            ValueRef::Number(n) => n.deserialize_u128(visitor),
+            other => Err(serde::de::Error::invalid_type(other.unexpected(), &visitor)),
+        }
+    }
     deserialize_number!(deserialize_f32);
     deserialize_number!(deserialize_f64);
 
@@ -607,9 +720,10 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
     where
         V: Visitor<'de>,
     {
-        match self.as_ref() {
-            ValueRef::Null => visitor.visit_none(),
-            _ => visitor.visit_some(self),
+        if self.is_null() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
         }
     }
 
@@ -668,6 +782,32 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
             // A `Value` from a `Value`: hand over a clone, as the text deserializer hands over
             // the value it parsed (a clone shares the document).
             return hand_off::hand_off(self.clone(), visitor);
+        }
+        if name == crate::serde::rawnumber::TOKEN {
+            if let Some(rn) = self.as_raw_number() {
+                let _guard = crate::serde::rawnumber::TrustedNumberGuard::enter(rn.as_str());
+                return visitor.visit_str(rn.as_str());
+            }
+            if let Some(n) = self.as_number() {
+                let s = n.to_string();
+                let _guard = crate::serde::rawnumber::TrustedNumberGuard::enter(&s);
+                return visitor.visit_string(s);
+            }
+            return Err(serde::de::Error::invalid_type(
+                self.as_ref().unexpected(),
+                &"a JSON number",
+            ));
+        }
+        if name == crate::lazyvalue::OWNED_LAZY_VALUE_TOKEN {
+            let s = crate::to_string(self)?;
+            let olv = std::mem::ManuallyDrop::new(crate::from_str::<crate::OwnedLazyValue>(&s)?);
+            return unsafe {
+                let binary = &*std::ptr::slice_from_raw_parts(
+                    &*olv as *const crate::OwnedLazyValue as *const u8,
+                    std::mem::size_of::<crate::OwnedLazyValue>(),
+                );
+                visitor.visit_bytes(binary)
+            };
         }
         visitor.visit_newtype_struct(self)
     }

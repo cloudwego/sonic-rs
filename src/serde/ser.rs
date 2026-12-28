@@ -18,9 +18,9 @@ use super::de::tri;
 use crate::{
     config::SerializeCfg,
     error::{Error, ErrorCode, Result},
-    format::{CompactFormatter, Formatter, PrettyFormatter},
+    format::{CompactFormatter, Formatter, PrettyFormatter, StreamingFormatter},
     lazyvalue::value::HasEsc,
-    writer::WriteExt,
+    writer::{IoWriter, WriteExt},
     OwnedLazyValue,
 };
 /// A structure for serializing Rust values into JSON.
@@ -121,12 +121,14 @@ macro_rules! impl_serialize_key_int {
 }
 
 macro_rules! impl_serialize_float_key {
-    ($($method:ident($ty:ty, $label:literal);)*) => {
+    ($($method:ident($ty:ty, $writer:ident, $label:literal);)*) => {
         $(
             fn $method(self, value: $ty) -> Result<String> {
                 if value.is_finite() {
-                    let mut buf = zmij::Buffer::new();
-                    Ok(buf.format_finite(value).to_owned())
+                    let mut buf = Vec::with_capacity(32);
+                    CompactFormatter.$writer(&mut buf, value).map_err(Error::io)?;
+                    // SAFETY: CompactFormatter float output is strictly ASCII
+                    Ok(unsafe { String::from_utf8_unchecked(buf) })
                 } else {
                     Err(key_must_be_str_or_num(Unexpected::Other($label)))
                 }
@@ -310,26 +312,15 @@ where
     }
 
     #[inline]
-    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq> {
         tri!(self
             .formatter
             .begin_array(&mut self.writer)
             .map_err(Error::io));
-        if len == Some(0) {
-            tri!(self
-                .formatter
-                .end_array(&mut self.writer)
-                .map_err(Error::io));
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::Empty),
-            })
-        } else {
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::First),
-            })
-        }
+        Ok(Compound::Map {
+            ser: self,
+            state: MapState::Stream(State::First),
+        })
     }
 
     #[inline]
@@ -388,15 +379,6 @@ where
                     next_key: None,
                 },
             })
-        } else if len == Some(0) {
-            tri!(self
-                .formatter
-                .end_object(&mut self.writer)
-                .map_err(Error::io));
-            Ok(Compound::Map {
-                ser: self,
-                state: MapState::Stream(State::Empty),
-            })
         } else {
             Ok(Compound::Map {
                 ser: self,
@@ -408,9 +390,10 @@ where
     #[inline]
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct> {
         match name {
-            crate::serde::rawnumber::TOKEN | crate::lazyvalue::TOKEN => {
-                Ok(Compound::RawValue { ser: self })
-            }
+            crate::serde::rawnumber::TOKEN | crate::lazyvalue::TOKEN => Ok(Compound::RawValue {
+                ser: self,
+                emitted: false,
+            }),
             _ => self.serialize_map(Some(len)),
         }
     }
@@ -448,55 +431,55 @@ where
     where
         T: ?Sized + Display,
     {
-        use self::fmt::Write;
-
-        struct Adapter<'ser, W: 'ser, F: 'ser> {
-            writer: &'ser mut W,
-            formatter: &'ser mut F,
-            error: Option<io::Error>,
-        }
-
-        impl<'ser, W, F> Write for Adapter<'ser, W, F>
-        where
-            W: WriteExt,
-            F: Formatter,
-        {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                debug_assert!(self.error.is_none());
-                match self.formatter.write_string_fast(self.writer, s, false) {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        self.error = Some(err);
-                        Err(fmt::Error)
-                    }
-                }
-            }
-        }
-
         tri!(self
             .formatter
             .begin_string(&mut self.writer)
             .map_err(Error::io));
-        let mut adapter = Adapter {
-            writer: &mut self.writer,
-            formatter: &mut self.formatter,
-            error: None,
-        };
-
-        match write!(adapter, "{value}") {
-            Ok(()) => {
-                debug_assert!(adapter.error.is_none());
-            }
-            Err(fmt::Error) => {
-                return Err(Error::io(adapter.error.expect("there should be an error")))
-            }
-        }
+        write_display(value, |fragment| {
+            self.formatter
+                .write_string_fast(&mut self.writer, fragment, false)
+        })?;
         tri!(self
             .formatter
             .end_string(&mut self.writer)
             .map_err(Error::io));
         Ok(())
     }
+}
+
+fn formatting_error() -> Error {
+    ser::Error::custom("error while formatting JSON value")
+}
+
+/// Writes `value` through `write`, returning the first I/O error even if `Display` ignores it
+/// and keeps writing. A `Display` error without an I/O error becomes a serialization error.
+fn write_display<T: ?Sized + Display>(
+    value: &T,
+    write: impl FnMut(&str) -> io::Result<()>,
+) -> Result<()> {
+    struct Adapter<F> {
+        write: F,
+        error: Option<io::Error>,
+    }
+
+    impl<F: FnMut(&str) -> io::Result<()>> fmt::Write for Adapter<F> {
+        fn write_str(&mut self, fragment: &str) -> fmt::Result {
+            if self.error.is_some() {
+                return Err(fmt::Error);
+            }
+            (self.write)(fragment).map_err(|error| {
+                self.error = Some(error);
+                fmt::Error
+            })
+        }
+    }
+
+    let mut adapter = Adapter { write, error: None };
+    let formatted = fmt::write(&mut adapter, format_args!("{value}"));
+    if let Some(error) = adapter.error {
+        return Err(Error::io(error));
+    }
+    formatted.map_err(|_| formatting_error())
 }
 
 // Not public API. Should be pub(crate).
@@ -518,6 +501,7 @@ pub enum Compound<'a, W: 'a, F: 'a> {
 
     RawValue {
         ser: &'a mut Serializer<W, F>,
+        emitted: bool,
     },
 }
 
@@ -558,12 +542,13 @@ where
             .formatter
             .begin_object_value(&mut ser.writer)
             .map_err(Error::io));
-        // Safety: serializer only emits valid UTF-8
-        let raw = unsafe { str::from_utf8_unchecked(&value_buf) };
-        tri!(ser
-            .formatter
-            .write_raw_value(&mut ser.writer, raw)
-            .map_err(Error::io));
+        match str::from_utf8(&value_buf) {
+            Ok(raw) => tri!(ser
+                .formatter
+                .write_raw_value(&mut ser.writer, raw)
+                .map_err(Error::io)),
+            Err(_) => tri!(ser.writer.write_all(&value_buf).map_err(Error::io)),
+        }
         tri!(ser
             .formatter
             .end_object_value(&mut ser.writer)
@@ -700,10 +685,7 @@ where
                     ser.formatter.end_object(&mut ser.writer).map_err(Error::io)
                 }
 
-                MapState::Sorted { entries, next_key } => {
-                    debug_assert!(next_key.is_none());
-                    write_sorted_entries(ser, entries)
-                }
+                MapState::Sorted { .. } => unreachable!(),
             },
 
             Compound::RawValue { .. } => unreachable!(),
@@ -823,9 +805,11 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::serialize_entry(self, key, value),
 
-            Compound::RawValue { ser, .. } => {
+            Compound::RawValue { ser, emitted } => {
                 if key == crate::serde::rawnumber::TOKEN || key == crate::lazyvalue::TOKEN {
-                    value.serialize(RawValueStrEmitter(ser))
+                    tri!(value.serialize(RawValueStrEmitter(ser)));
+                    *emitted = true;
+                    Ok(())
                 } else {
                     Err(invalid_raw_value())
                 }
@@ -838,7 +822,13 @@ where
         match self {
             Compound::Map { .. } => ser::SerializeMap::end(self),
 
-            Compound::RawValue { .. } => Ok(()),
+            Compound::RawValue { emitted, .. } => {
+                if emitted {
+                    Ok(())
+                } else {
+                    Err(invalid_raw_value())
+                }
+            }
         }
     }
 }
@@ -881,7 +871,12 @@ where
 
                 MapState::Sorted { entries, next_key } => {
                     debug_assert!(next_key.is_none());
-                    write_sorted_entries(ser, entries)
+                    tri!(write_sorted_entries(ser, entries));
+                    tri!(ser
+                        .formatter
+                        .end_object_value(&mut ser.writer)
+                        .map_err(Error::io));
+                    ser.formatter.end_object(&mut ser.writer).map_err(Error::io)
                 }
             },
 
@@ -952,8 +947,8 @@ impl serde::Serializer for SortedKeySerializer {
     }
 
     impl_serialize_float_key! {
-        serialize_f32(f32, "NaN or Infinite f32");
-        serialize_f64(f64, "NaN or Infinite f64");
+        serialize_f32(f32, write_f32, "NaN or Infinite f32");
+        serialize_f64(f64, write_f64, "NaN or Infinite f64");
     }
 
     #[inline]
@@ -1066,7 +1061,14 @@ impl serde::Serializer for SortedKeySerializer {
     where
         T: ?Sized + Display,
     {
-        Ok(value.to_string())
+        use std::fmt::Write;
+        let mut s = String::new();
+        write!(&mut s, "{value}").map_err(|_| {
+            Error::ser_error(ErrorCode::Message(std::borrow::Cow::Borrowed(
+                "a Display implementation returned an error unexpectedly",
+            )))
+        })?;
+        Ok(s)
     }
 }
 
@@ -1181,7 +1183,7 @@ where
     }
 
     fn serialize_char(self, value: char) -> Result<()> {
-        self.ser.serialize_str(&value.to_string())
+        self.ser.serialize_char(value)
     }
 
     fn serialize_bytes(self, _value: &[u8]) -> Result<()> {
@@ -1400,7 +1402,10 @@ impl<'a, W: WriteExt, F: Formatter> ser::Serializer for RawValueStrEmitter<'a, W
     where
         T: ?Sized + Display,
     {
-        self.serialize_str(&value.to_string())
+        // Unlike `ToString::to_string`, report a `Display` error instead of panicking.
+        let mut raw = String::new();
+        fmt::write(&mut raw, format_args!("{value}")).map_err(|_| formatting_error())?;
+        self.serialize_str(&raw)
     }
 }
 
@@ -1419,6 +1424,49 @@ where
     T: ?Sized + Serialize,
 {
     let mut ser = Serializer::new(writer);
+    value.serialize(&mut ser)
+}
+
+/// Serialize the given data structure as compact JSON into any [`io::Write`].
+///
+/// Unlike [`to_writer`], the writer does not have to implement [`WriteExt`], and no
+/// [`BufferedWriter`](crate::writer::BufferedWriter) is needed. Strings are escaped straight
+/// from the input into the writer, so the serializer allocates no scratch buffer for them. The
+/// output is byte-for-byte the same as [`to_vec`]. This suits writers with a fixed capacity,
+/// such as `&mut [u8]`, and writers that should not sit behind a hidden buffer that grows with
+/// the largest string in the value.
+///
+/// Allocations made by `T`'s `Serialize` implementation or by the writer itself are not
+/// affected. For example, serializing a [`Value`](crate::Value) object with the `sort_keys`
+/// feature still allocates to sort its keys.
+///
+/// The writer receives many small writes, so wrap an unbuffered writer such as a socket in
+/// [`std::io::BufWriter`]. The writer is not flushed. If serialization fails, the writer may
+/// already hold a prefix of the output.
+///
+/// # Examples
+///
+/// ```
+/// let mut out = [0u8; 32];
+/// let mut cursor = &mut out[..];
+/// sonic_rs::to_writer_io(&mut cursor, &("a\"b", 1)).unwrap();
+/// let remaining = cursor.len();
+/// assert_eq!(&out[..out.len() - remaining], br#"["a\"b",1]"#);
+/// ```
+///
+/// # Errors
+///
+/// Serialization can fail if `T`'s implementation of `Serialize` decides to
+/// fail, if `T` contains a map with non-string keys, or if the writer returns
+/// an I/O error. The first I/O error is returned even if a `Display`
+/// implementation passed to `collect_str` ignores it.
+#[inline]
+pub fn to_writer_io<W, T>(writer: W, value: &T) -> Result<()>
+where
+    W: io::Write,
+    T: ?Sized + Serialize,
+{
+    let mut ser = Serializer::with_formatter(IoWriter(writer), StreamingFormatter);
     value.serialize(&mut ser)
 }
 
@@ -1497,6 +1545,9 @@ where
     T: ?Sized + Serialize,
 {
     let vec = tri!(to_vec(value));
+    if vec.is_empty() {
+        return Err(invalid_raw_value());
+    }
     // Safety: serializer only emits valid UTF-8
     let string = unsafe { String::from_utf8_unchecked(vec) };
 

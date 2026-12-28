@@ -1,14 +1,13 @@
 //! Represents a parsed JSON object.
-use std::{iter::FusedIterator, marker::PhantomData, slice};
+use std::{iter::FusedIterator, marker::PhantomData, ptr::NonNull, slice};
 
 use faststr::FastStr;
-use ref_cast::RefCast;
 
 use super::{
     node::{ValueMut, ValueRefInner},
     value_trait::JsonValueTrait,
 };
-use crate::{serde::tri, util::reborrow::DormantMutRef, value::node::Value};
+use crate::{util::reborrow::DormantMutRef, value::node::Value};
 
 /// Represents the JSON object. The inner implement is a key-value array. Its order is as same as
 /// origin JSON.
@@ -40,9 +39,37 @@ use crate::{serde::tri, util::reborrow::DormantMutRef, value::node::Value};
 /// ```
 /// If you care about that, recommend to use `HashMap` or `BTreeMap` instead. The parse performance
 /// is slower than `Object`.
-#[derive(Debug, Clone, RefCast)]
+///
+/// Converting an arbitrary [`Value`] to `&Object` must go through
+/// [`crate::JsonContainerTrait::as_object`] (not `ref_cast::RefCast`):
+/// ```compile_fail,E0599
+/// use ref_cast::RefCast;
+/// use sonic_rs::{from_str, Object, Value};
+///
+/// let v: Value = from_str("\"not an object\"").unwrap();
+/// let _ = Object::ref_cast(&v);
+/// ```
+#[derive(Debug, Clone)]
 #[repr(transparent)]
 pub struct Object(pub(crate) Value);
+
+impl Object {
+    /// # Safety
+    /// Caller must ensure `v.is_object()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_ref(v: &Value) -> &Self {
+        debug_assert!(v.is_object());
+        &*(v as *const Value as *const Self)
+    }
+
+    /// # Safety
+    /// Caller must ensure `v.is_object()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_mut(v: &mut Value) -> &mut Self {
+        debug_assert!(v.is_object());
+        &mut *(v as *mut Value as *mut Self)
+    }
+}
 
 impl Default for Object {
     fn default() -> Self {
@@ -56,8 +83,33 @@ impl PartialEq for Object {
         if self.len() != other.len() {
             return false;
         }
-        // because we allow duplicated keys in object, so we need to compare by `get`
-        self.iter().all(|(k, _)| other.get(&k) == self.get(&k))
+        if self.is_empty() {
+            return true;
+        }
+        // Fast path when both sides have unique keys (maps): order-independent key->value lookup.
+        if matches!(
+            (self.0.as_ref2(), other.0.as_ref2()),
+            (ValueRefInner::ObjectOwned(_), ValueRefInner::ObjectOwned(_))
+        ) {
+            return self.iter().all(|(k, v)| other.get(&k) == Some(v));
+        }
+        // General path: symmetric multiset equality over (key, value) pairs so duplicate keys
+        // preserve reflexivity, symmetry, and transitivity.
+        let mut matched = vec![false; other.len()];
+        for (k, v) in self.iter() {
+            let mut found = false;
+            for (idx, (ok, ov)) in other.iter().enumerate() {
+                if !matched[idx] && ok == k && ov == v {
+                    matched[idx] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -372,18 +424,19 @@ impl Object {
     /// ```
     #[inline]
     pub fn entry<'a, Q: AsRef<str> + ?Sized>(&'a mut self, key: &'a Q) -> Entry<'a> {
+        let key_str = key.as_ref();
         let (obj, dormant_obj) = DormantMutRef::new(self);
-        match obj.0.get_key_mut(key.as_ref()) {
+        match obj.0.get_key_mut(key_str) {
             None => {
                 // check flat
-                let key = Value::copy_str(key.as_ref());
+                let key = Value::copy_str(key_str);
                 Entry::Vacant(VacantEntry {
                     key,
                     dormant_obj,
                     _marker: PhantomData,
                 })
             }
-            Some(handle) => Entry::Occupied(OccupiedEntry::new(handle, key.as_ref(), dormant_obj)),
+            Some(handle) => Entry::Occupied(OccupiedEntry::new(handle, key_str, dormant_obj)),
         }
     }
 
@@ -476,11 +529,20 @@ impl Object {
 
 /// A view into a single occupied location in a `Object`.
 pub struct OccupiedEntry<'a> {
-    handle: &'a mut Value,
+    // Raw pointer (not `&'a mut Value`) so `remove(self)` does not carry a
+    // function-entry Stacked/Tree Borrows protector conflicting with `dormant_obj.reborrow()`.
+    handle: NonNull<Value>,
     key: &'a str,
     dormant_obj: DormantMutRef<'a, Object>,
     _marker: PhantomData<&'a mut Pair>,
 }
+
+// SAFETY: `OccupiedEntry<'a>` holds an exclusive borrow of the entry's `Value` and its
+// parent `Object` for `'a` (just like `&'a mut Value` and `DormantMutRef<'a, Object>`).
+// Shared access (`&OccupiedEntry`) only exposes `&Value`, mutation requires `&mut self`
+// or ownership, and `Value` is `Send + Sync`.
+unsafe impl Send for OccupiedEntry<'_> {}
+unsafe impl Sync for OccupiedEntry<'_> {}
 
 impl<'a> OccupiedEntry<'a> {
     /// Gets a reference to the value in the entry.
@@ -502,7 +564,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn get(&self) -> &Value {
-        self.handle
+        unsafe { self.handle.as_ref() }
     }
 
     /// Gets a mutable reference to the value in the entry.
@@ -525,7 +587,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn get_mut(&mut self) -> &mut Value {
-        self.handle
+        unsafe { self.handle.as_mut() }
     }
 
     /// Converts the entry into a mutable reference to its value.
@@ -548,7 +610,7 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn into_mut(self) -> &'a mut Value {
-        self.handle
+        unsafe { &mut *self.handle.as_ptr() }
     }
 
     /// Sets the value of the entry, and returns the entry's old value.
@@ -569,9 +631,8 @@ impl<'a> OccupiedEntry<'a> {
     /// ```
     #[inline]
     pub fn insert<T: Into<Value>>(&mut self, val: T) -> Value {
-        let old = self.handle.take();
-        *self.handle = val.into();
-        old
+        let new_val = val.into();
+        std::mem::replace(self.get_mut(), new_val)
     }
 
     /// Takes the value out of the entry, and returns it.
@@ -608,7 +669,7 @@ impl<'a> OccupiedEntry<'a> {
         dormant_obj: DormantMutRef<'a, Object>,
     ) -> Self {
         Self {
-            handle,
+            handle: NonNull::from(handle),
             key,
             dormant_obj,
             _marker: PhantomData,
@@ -741,8 +802,8 @@ impl<'a> Entry<'a> {
     #[inline]
     pub fn and_modify<F: FnOnce(&mut Value)>(self, f: F) -> Self {
         match self {
-            Entry::Occupied(entry) => {
-                f(entry.handle);
+            Entry::Occupied(mut entry) => {
+                f(entry.get_mut());
                 Entry::Occupied(entry)
             }
             Entry::Vacant(entry) => Entry::Vacant(entry),
@@ -823,6 +884,12 @@ impl<'a> Iterator for Iter<'a> {
             IterInner::Slice(iter) => iter.next().map(|(k, v)| (k.as_str().unwrap(), v)),
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for Iter<'a> {
@@ -850,6 +917,12 @@ impl<'a> Iterator for IterMut<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(k, v)| (k.as_str(), v))
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for IterMut<'a> {
@@ -870,6 +943,12 @@ impl<'a> Iterator for Keys<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next().map(|(k, _)| k)
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
 }
 
 impl<'a> ExactSizeIterator for Keys<'a> {
@@ -889,6 +968,12 @@ macro_rules! impl_value_iter {
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
                 self.0.next().map(|(_, v)| v)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let len = self.len();
+                (len, Some(len))
             }
         }
 
@@ -958,12 +1043,7 @@ impl serde::ser::Serialize for Object {
     where
         S: serde::ser::Serializer,
     {
-        use serde::ser::SerializeMap;
-        let mut map = tri!(serializer.serialize_map(Some(self.len())));
-        for (k, v) in self {
-            tri!(map.serialize_entry(k, v));
-        }
-        map.end()
+        self.0.serialize(serializer)
     }
 }
 

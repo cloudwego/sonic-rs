@@ -4,7 +4,7 @@ use std::{
     fmt::Debug,
     num::NonZeroU8,
     ops::Deref,
-    slice::{from_raw_parts, from_raw_parts_mut},
+    slice::from_raw_parts,
     str::{from_utf8, from_utf8_unchecked},
 };
 
@@ -213,6 +213,53 @@ pub(crate) struct Pair<'de> {
 /// [`ErrorCode::RecursionLimitExceeded`] instead of overflowing the stack.
 pub(crate) const MAX_ALLOWED_DEPTH: u8 = u8::MAX;
 
+/// The containers a checked skip is inside, as bits above a sentinel bit, the innermost lowest
+/// (set for an object). Up to 63 fit in `bits` and deeper ones spill whole words to the heap,
+/// so skipping a value nested up to 63 levels deep does not allocate.
+struct Containers {
+    bits: u64,
+    spilled: Vec<u64>,
+}
+
+impl Containers {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            bits: 1,
+            spilled: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn in_object(&self) -> bool {
+        debug_assert!(self.bits != 1);
+        self.bits & 1 == 1
+    }
+
+    #[inline(always)]
+    fn enter(&mut self, object: bool) {
+        if self.bits >> 63 == 1 {
+            self.spilled.push(self.bits);
+            self.bits = 1;
+        }
+        self.bits = (self.bits << 1) | object as u64;
+    }
+
+    /// Leaves the innermost container and returns whether another one encloses it.
+    #[inline(always)]
+    fn leave(&mut self) -> bool {
+        debug_assert!(self.bits != 1);
+        self.bits >>= 1;
+        if self.bits == 1 {
+            match self.spilled.pop() {
+                Some(bits) => self.bits = bits,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
 pub struct Parser<R> {
     pub read: R,
     error_index: usize,   // mark the error position
@@ -304,7 +351,7 @@ where
         // check errors, if exceed, the reason must be eof, and begin parsing the padding chars
         let mut index = self.error_index();
         let len = self.read.as_u8_slice().len();
-        if index > len {
+        if index > len || (index == len && self.read.index() > len) {
             reason = EofWhileParsing;
             index = len;
         }
@@ -321,11 +368,23 @@ where
         }
     }
 
+    /// Parses a number after its first byte has been consumed.
+    /// The unchecked fast path is internal because ordinary readers lack padding.
+    ///
+    /// ```compile_fail,E0624
+    /// use sonic_rs::{parser::Parser, Read};
+    /// let mut parser = Parser::new(Read::from(&b"1"[..]));
+    /// let _ = parser.parse_number_unchecked(b'1');
+    /// ```
     #[inline(always)]
     pub fn parse_number(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
         let neg = first == b'-';
-        let mut now = reader.index() - (!neg as usize);
+        let mut now = if neg {
+            reader.index()
+        } else {
+            reader.index().saturating_sub(1)
+        };
         let data = reader.as_u8_slice();
         let ret = parse_number(data, &mut now, neg);
         reader.set_index(now);
@@ -336,7 +395,11 @@ where
     pub fn parse_float32(&mut self, first: u8) -> Result<f32> {
         let reader = &mut self.read;
         let neg = first == b'-';
-        let mut now = reader.index() - (!neg as usize);
+        let mut now = if neg {
+            reader.index()
+        } else {
+            reader.index().saturating_sub(1)
+        };
         let data = reader.as_u8_slice();
         let ret = parse_float32(data, &mut now, neg);
         reader.set_index(now);
@@ -346,7 +409,7 @@ where
     /// Unchecked number parsing — requires padded buffer (PaddedSliceRead).
     /// Uses the full padded buffer (including padding) so unchecked access is safe.
     #[inline(always)]
-    pub fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
+    fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
         let neg = first == b'-';
         let mut now = reader.index() - (!neg as usize);
@@ -360,7 +423,9 @@ where
     /// Parse a JSON string and visit it.
     /// When `strbuf` is Some, copies into the buffer (owned, calls visit_str).
     /// When `strbuf` is None, parses inplace zero-copy (calls visit_borrowed_str).
-    #[inline(always)]
+    // Keep scalar/SIMD scratch frames out of recursive DOM frames in debug builds.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn parse_string_visit<V>(&mut self, vis: &mut V, strbuf: Option<&mut Vec<u8>>) -> Result<()>
     where
         V: JsonVisitor<'de>,
@@ -391,7 +456,8 @@ where
     /// Only called when strbuf=None (padded reader path). PaddedSliceRead has 64 bytes
     /// of zero-padding beyond valid JSON, so scanning 24 bytes ahead is always safe.
     /// Padding bytes (0x00) are < 0x20 and will bail to parse_string_visit.
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn parse_key_scalar<V>(&mut self, vis: &mut V) -> Result<()>
     where
         V: JsonVisitor<'de>,
@@ -418,7 +484,8 @@ where
     }
 
     /// Parse a number. When `inplace` is true, visits as borrowed raw number.
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn parse_number_visit<V>(&mut self, first: u8, vis: &mut V, inplace: bool) -> Result<()>
     where
         V: JsonVisitor<'de>,
@@ -564,7 +631,11 @@ where
     /// Dispatch value parsing based on the peeked byte.
     /// When `strbuf` is None, strings are parsed inplace (zero-copy borrowed).
     /// When `strbuf` is Some, strings are parsed into the buffer (owned copy).
-    #[inline(always)]
+    // This frame stays live while a child container is parsed. Separating only this
+    // dispatcher is insufficient: its scalar helpers must also stay out of line in
+    // debug builds so their scratch space is not retained at every nesting level.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn dispatch_value<V>(
         &mut self,
         ch: Option<u8>,
@@ -812,7 +883,15 @@ where
 
     #[inline(always)]
     pub fn parse_str<'own>(&mut self, buf: &'own mut Vec<u8>) -> Result<Reference<'de, 'own, str>> {
-        match self.parse_string_raw(buf) {
+        self.parse_str_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_str_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<Reference<'de, 'own, str>> {
+        match self.parse_string_raw_with_capacity::<INITIAL_CAPACITY>(buf) {
             Ok(ParsedSlice::Copied(buf)) => {
                 if self.check_invalid_utf8(self.cfg.utf8_lossy)? {
                     // repr the invalid utf-8
@@ -965,9 +1044,9 @@ where
                 return perr!(self, ControlCharacterWhileParsingString);
             }
 
-            // write the chunk to buf, we will set new_len later
-            let chunk = from_raw_parts_mut(buf.as_mut_ptr().add(buf.len()), StringBlock::LANES);
-            v.write_to_slice_unaligned_unchecked(chunk);
+            // write the chunk to spare capacity via raw pointer (avoids creating `&mut [u8]`
+            // over uninitialized Vec spare capacity)
+            v.storeu(buf.as_mut_ptr().add(buf.len()));
 
             if block.has_quote_first() {
                 let cnt = block.quote_index();
@@ -1020,6 +1099,14 @@ where
         &mut self,
         buf: &'own mut Vec<u8>,
     ) -> Result<ParsedSlice<'de, 'own>> {
+        self.parse_string_raw_with_capacity::<0>(buf)
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_string_raw_with_capacity<'own, const INITIAL_CAPACITY: usize>(
+        &mut self,
+        buf: &'own mut Vec<u8>,
+    ) -> Result<ParsedSlice<'de, 'own>> {
         // now reader is start after `"`, so we can directly skipstring
         let start = self.read.index();
         #[cfg(all(target_feature = "neon", target_arch = "aarch64"))]
@@ -1050,6 +1137,9 @@ where
 
                 // copy unescaped parts to buf
                 buf.clear();
+                if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                    buf.reserve(INITIAL_CAPACITY);
+                }
                 buf.extend_from_slice(&self.read.as_u8_slice()[start..self.read.index() - 1]);
 
                 return unsafe { self.parse_string_escaped(buf) };
@@ -1069,6 +1159,9 @@ where
                 }
                 b'\\' => {
                     buf.clear();
+                    if INITIAL_CAPACITY > 0 && buf.capacity() == 0 {
+                        buf.reserve(INITIAL_CAPACITY);
+                    }
                     buf.extend_from_slice(self.read.slice_unchecked(start, self.read.index()));
                     self.read.eat(1);
                     return unsafe { self.parse_string_escaped(buf) };
@@ -1168,10 +1261,13 @@ where
     fn skip_escaped_chars(&mut self) -> Result<()> {
         match self.read.peek() {
             Some(b'u') => {
-                if self.read.remain() < 6 {
-                    return perr!(self, EofWhileParsing);
-                } else {
-                    self.read.eat(5);
+                // `\u` must be followed by exactly four hex digits, as when the string is parsed
+                match self.read.peek_n(5) {
+                    Some([_, hex @ ..]) if hex.iter().all(u8::is_ascii_hexdigit) => {
+                        self.read.eat(5)
+                    }
+                    Some(_) => return perr!(self, InvalidEscape),
+                    None => return perr!(self, EofWhileParsing),
                 }
             }
             Some(c) => {
@@ -1264,46 +1360,43 @@ where
         }
     }
 
-    // Keep ancestor containers on the heap, not the call stack. A raw or ignored
-    // value may be deeper than a typed DTO without materializing nested values.
+    // Keep enclosing containers off the call stack. A raw or ignored value may be deeper than a
+    // typed DTO without materializing nested values.
+    //
+    // Not inlined: from rustc 1.85 a downstream crate then links the copy compiled here, with
+    // this crate's private helpers inlined into it, instead of instantiating its own.
+    #[inline(never)]
     fn skip_container_checked(&mut self, opening: u8) -> Result<()> {
-        let mut parents = Vec::new();
-        let mut enclosing = None;
+        debug_assert!(matches!(opening, b'[' | b'{'));
+        let mut containers = Containers::new();
         let mut ch = opening;
         loop {
-            let entered = match ch {
+            let mut after_value = match ch {
                 b'[' | b'{' => {
-                    parents.extend(enclosing.take());
-                    Some(ch)
+                    containers.enter(ch == b'{');
+                    false
                 }
                 b'"' => {
                     self.skip_string()?;
-                    None
+                    true
                 }
                 b'-' | b'0'..=b'9' => {
                     self.skip_number(ch)?;
-                    None
+                    true
                 }
                 b't' => {
                     self.parse_literal("rue")?;
-                    None
+                    true
                 }
                 b'f' => {
                     self.parse_literal("alse")?;
-                    None
+                    true
                 }
                 b'n' => {
                     self.parse_literal("ull")?;
-                    None
+                    true
                 }
                 _ => return perr!(self, InvalidJsonValue),
-            };
-            let (mut after_value, mut container) = match entered {
-                Some(container) => (false, container),
-                None => match enclosing.take() {
-                    Some(container) => (true, container),
-                    None => return Ok(()),
-                },
             };
             loop {
                 match self.skip_space_peek() {
@@ -1311,29 +1404,28 @@ where
                         self.read.eat(1);
                         break;
                     }
-                    Some(b']') if container == b'[' => {}
-                    Some(b'}') if container == b'{' => {}
+                    Some(b']') if !containers.in_object() => {}
+                    Some(b'}') if containers.in_object() => {}
                     Some(_) if !after_value => break,
                     Some(_) => {
                         return perr!(
                             self,
-                            if container == b'[' {
-                                ExpectedArrayCommaOrEnd
-                            } else {
+                            if containers.in_object() {
                                 ExpectedObjectCommaOrEnd
+                            } else {
+                                ExpectedArrayCommaOrEnd
                             }
                         );
                     }
                     None => return perr!(self, EofWhileParsing),
                 }
                 self.read.eat(1);
-                container = match parents.pop() {
-                    Some(container) => container,
-                    None => return Ok(()),
-                };
+                if !containers.leave() {
+                    return Ok(());
+                }
                 after_value = true;
             }
-            if container == b'{' {
+            if containers.in_object() {
                 match self.skip_space() {
                     Some(b'"') => {}
                     Some(_) => return perr!(self, ExpectObjectKeyOrEnd),
@@ -1342,7 +1434,6 @@ where
                 self.skip_string()?;
                 self.parse_object_clo()?;
             }
-            enclosing = Some(container);
             ch = match self.skip_space() {
                 Some(ch) => ch,
                 None => return perr!(self, EofWhileParsing),
@@ -1484,7 +1575,7 @@ where
 
     #[inline(always)]
     fn skip_number_unsafe(&mut self) -> Result<()> {
-        let _ = self.get_next_token(*b"]},", 0);
+        let _ = self.get_next_token(*b"]}, \t\r\n", 0);
         Ok(())
     }
 
@@ -1518,7 +1609,13 @@ where
 
     #[inline(always)]
     pub fn skip_number(&mut self, first: u8) -> Result<&'de str> {
+        if !(first == b'-' || first.is_ascii_digit()) || self.read.index() == 0 {
+            return perr!(self, InvalidNumber);
+        }
         let start = self.read.index() - 1;
+        if self.read.at(start) != first {
+            return perr!(self, InvalidNumber);
+        }
         self.do_skip_number(first)?;
         let end = self.read.index();
         Ok(as_str(self.read.slice_unchecked(start, end)))
@@ -1720,15 +1817,24 @@ where
         }
 
         // deal with the empty object
-        match self.get_next_token(*b"\"}", 1) {
-            Some(b'"') => {}
-            Some(b'}') => return perr!(self, GetInEmptyObject),
-            None => return perr!(self, EofWhileParsing),
-            Some(_) => unreachable!(),
+        if checked {
+            match self.skip_space() {
+                Some(b'"') => {}
+                Some(b'}') => return perr!(self, GetInEmptyObject),
+                None => return perr!(self, EofWhileParsing),
+                _ => return perr!(self, ExpectObjectKeyOrEnd),
+            }
+        } else {
+            match self.get_next_token(*b"\"}", 1) {
+                Some(b'"') => {}
+                Some(b'}') => return perr!(self, GetInEmptyObject),
+                None => return perr!(self, EofWhileParsing),
+                Some(_) => unreachable!(),
+            }
         }
 
         loop {
-            let key = self.parse_string_raw(temp_buf)?;
+            let key = self.parse_string_raw_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(temp_buf)?;
             self.parse_object_clo()?;
             if key.len() == target_key.len() && key.as_ref() == target_key.as_bytes() {
                 return Ok(());
@@ -1777,12 +1883,10 @@ where
             None => return perr!(self, EofWhileParsing),
         }
 
-        if checked {
-            match self.skip_space_peek() {
-                Some(b']') => return perr!(self, GetInEmptyArray),
-                Some(_) => {}
-                None => return perr!(self, EofWhileParsing),
-            }
+        match self.skip_space_peek() {
+            Some(b']') => return perr!(self, GetInEmptyArray),
+            Some(_) => {}
+            None => return perr!(self, EofWhileParsing),
         }
 
         while count > 0 {
@@ -1836,11 +1940,23 @@ where
     where
         P::Item: Index,
     {
-        // temp buf reused when parsing each escaped key
-        let mut temp_buf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        // Unescaped keys borrow the input and do not need a scratch allocation.
+        self.get_from_with_scratch(path, checked, &mut Vec::new())
+    }
+
+    pub(crate) fn get_from_with_scratch<P: IntoIterator>(
+        &mut self,
+        path: P,
+        checked: bool,
+        temp_buf: &mut Vec<u8>,
+    ) -> Result<(&'de [u8], ParseStatus)>
+    where
+        P::Item: Index,
+    {
+        temp_buf.clear();
         for jp in path.into_iter() {
             if let Some(key) = jp.as_key() {
-                self.get_from_object(key, &mut temp_buf, checked)
+                self.get_from_object(key, temp_buf, checked)
             } else if let Some(index) = jp.as_index() {
                 self.get_from_array(index, checked)
             } else {
@@ -1850,16 +1966,22 @@ where
         self.skip_one(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_many_rec(
         &mut self,
         node: &PointerTreeNode,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         strbuf: &mut Vec<u8>,
         remain: &mut usize,
         is_safe: bool,
+        validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         // all path has parsed
         if *remain == 0 {
+            if need_full_container {
+                self.skip_one(true)?;
+            }
             return Ok(());
         }
 
@@ -1872,39 +1994,68 @@ where
         // need write to out, record the start position
         let start = self.read.index();
         let slice: &'de [u8];
+        let child_need_full = need_full_container || !node.order.is_empty();
 
         let mut status = ParseStatus::None;
         match &node.children {
+            // A leaf is skipped iteratively; only traversal through the pointer tree recurses.
             PointerTreeInner::Empty => {
                 status = self.skip_one(true)?.1;
             }
-            PointerTreeInner::Index(midxs) => {
-                self.get_many_index(midxs, strbuf, out, remain, is_safe)?
-            }
-            PointerTreeInner::Key(mkeys) => {
-                self.get_many_keys(mkeys, strbuf, out, remain, is_safe)?
+            children => {
+                self.enter_nested()?;
+                let ret = match (children, ch) {
+                    (PointerTreeInner::Both(_, midxs), Some(b'['))
+                    | (PointerTreeInner::Index(midxs), _) => self.get_many_index(
+                        midxs,
+                        strbuf,
+                        out,
+                        remain,
+                        is_safe,
+                        validate_utf8,
+                        child_need_full,
+                    ),
+                    (PointerTreeInner::Key(mkeys) | PointerTreeInner::Both(mkeys, _), _) => self
+                        .get_many_keys(
+                            mkeys,
+                            strbuf,
+                            out,
+                            remain,
+                            is_safe,
+                            validate_utf8,
+                            child_need_full,
+                        ),
+                    (PointerTreeInner::Empty, _) => unreachable!(),
+                };
+                self.leave_nested();
+                ret?
             }
         };
 
         if !node.order.is_empty() {
             slice = self.read.slice_unchecked(start, self.read.index());
             let lv = LazyValue::new(slice.into(), status.into());
+            // Each path at this node is filled together, so one slot tells us if it is new.
+            if out[node.order[0]].is_none() {
+                *remain -= node.order.len();
+            }
             for p in &node.order {
                 out[*p] = Some(lv.clone());
             }
-            *remain -= node.order.len();
         }
         Ok(())
     }
 
-    #[allow(clippy::mutable_key_type)]
+    #[allow(clippy::mutable_key_type, clippy::too_many_arguments)]
     fn get_many_keys(
         &mut self,
         mkeys: &MultiKey,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
+        validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         // `parse_str` only clears the buffer before copying an escaped key, so a
         // key parsed earlier (by the caller or an earlier sibling) can leave its
@@ -1933,11 +2084,27 @@ where
         }
 
         loop {
-            let key = self.parse_str(strbuf)?;
+            let key_hit = if validate_utf8 {
+                let raw_key =
+                    self.parse_string_raw_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(strbuf)?;
+                let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
+                mkeys.get(key)
+            } else {
+                let key = self.parse_str_with_capacity::<DEFAULT_KEY_BUF_CAPACITY>(strbuf)?;
+                mkeys.get(key.deref())
+            };
             self.parse_object_clo()?;
-            if let Some(val) = mkeys.get(key.deref()) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
-                if *remain == 0 {
+            if let Some(val) = key_hit {
+                self.get_many_rec(
+                    val,
+                    out,
+                    strbuf,
+                    remain,
+                    checked,
+                    validate_utf8,
+                    need_full_container,
+                )?;
+                if *remain == 0 && !need_full_container {
                     break;
                 }
             } else if checked {
@@ -1991,13 +2158,16 @@ where
         reader.slice_unchecked(start, start + reader.remain())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_many_index(
         &mut self,
         midx: &MultiIndex,
         strbuf: &mut Vec<u8>,
-        out: &mut Vec<Option<LazyValue<'de>>>,
+        out: &mut [Option<LazyValue<'de>>],
         remain: &mut usize,
         checked: bool,
+        validate_utf8: bool,
+        need_full_container: bool,
     ) -> Result<()> {
         match self.skip_space() {
             Some(b'[') => {}
@@ -2015,9 +2185,17 @@ where
 
         loop {
             if let Some(val) = midx.get(&index) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
+                self.get_many_rec(
+                    val,
+                    out,
+                    strbuf,
+                    remain,
+                    checked,
+                    validate_utf8,
+                    need_full_container,
+                )?;
                 visited += 1;
-                if *remain == 0 {
+                if *remain == 0 && !need_full_container {
                     break;
                 }
             } else if checked {
@@ -2059,26 +2237,88 @@ where
             }
         }
 
-        // check whether remaining unknown keys
-        if visited < midx.len() {
+        // check whether any unvisited requested index still has unresolved output slots
+        if *remain > 0
+            && visited < midx.len()
+            && midx
+                .iter()
+                .any(|(&idx, child)| idx > index && Self::has_unresolved_slot(child, out))
+        {
             perr!(self, GetIndexOutOfArray)
         } else {
             Ok(())
         }
     }
 
+    #[cold]
+    fn has_unresolved_slot(root: &PointerTreeNode, out: &[Option<LazyValue<'de>>]) -> bool {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(&first) = node.order.first() {
+                if out[first].is_none() {
+                    return true;
+                }
+            }
+            match &node.children {
+                PointerTreeInner::Empty => {}
+                PointerTreeInner::Index(midx) => stack.extend(midx.values()),
+                PointerTreeInner::Key(mkeys) => stack.extend(mkeys.values()),
+                PointerTreeInner::Both(keys, indices) => {
+                    stack.extend(keys.values());
+                    stack.extend(indices.values());
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn get_many(
         &mut self,
         tree: &PointerTree,
         is_safe: bool,
+        validate_utf8: bool,
     ) -> Result<Vec<Option<LazyValue<'de>>>> {
-        let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
+        let mut strbuf = Vec::new();
         let mut remain = tree.size();
         let mut out: Vec<Option<LazyValue<'de>>> = Vec::with_capacity(tree.size());
         out.resize(tree.size(), Option::default());
         let cur = &tree.root;
-        self.get_many_rec(cur, &mut out, &mut strbuf, &mut remain, is_safe)?;
+        self.get_many_rec(
+            cur,
+            &mut out,
+            &mut strbuf,
+            &mut remain,
+            is_safe,
+            validate_utf8,
+            false,
+        )?;
         Ok(out)
+    }
+
+    pub(crate) fn get_many_into(
+        &mut self,
+        tree: &PointerTree,
+        out: &mut [Option<LazyValue<'de>>],
+        strbuf: &mut Vec<u8>,
+        validate_utf8: bool,
+    ) -> Result<()> {
+        if out.len() != tree.size() {
+            return Err(crate::error::make_error(
+                "Output slice length must match pointer tree size".into(),
+            ));
+        }
+        out.fill_with(|| None);
+        strbuf.clear();
+        let mut remain = tree.size();
+        self.get_many_rec(
+            &tree.root,
+            out,
+            strbuf,
+            &mut remain,
+            true,
+            validate_utf8,
+            false,
+        )
     }
 
     #[cold]
@@ -2108,17 +2348,19 @@ where
             },
             b'"' => {
                 let mut scratch = Vec::new();
-                match self.parse_str(&mut scratch) {
-                    Ok(s) if std::str::from_utf8(s.as_bytes()).is_ok() => {
-                        de::Error::invalid_type(Unexpected::Str(&s), exp)
-                    }
-                    Ok(s) => de::Error::invalid_type(Unexpected::Bytes(s.as_bytes()), exp),
+                match self.parse_string_raw(&mut scratch) {
+                    Ok(s) => match std::str::from_utf8(s.as_ref()) {
+                        Ok(valid) => de::Error::invalid_type(Unexpected::Str(valid), exp),
+                        Err(_) => de::Error::invalid_type(Unexpected::Bytes(s.as_ref()), exp),
+                    },
                     Err(err) => return err,
                 }
             }
             // for correctness, we will parse the whole object or array.
             b'[' => {
-                self.read.backward(1);
+                if self.read.index() > 0 {
+                    self.read.backward(1);
+                }
 
                 match self.skip_one(true) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Seq, exp),
@@ -2126,7 +2368,9 @@ where
                 }
             }
             b'{' => {
-                self.read.backward(1);
+                if self.read.index() > 0 {
+                    self.read.backward(1);
+                }
                 match self.skip_one(true) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Map, exp),
                     Err(err) => return err,
@@ -2143,6 +2387,14 @@ where
     R: Reader<'de>,
 {
     pub fn get_by_schema(&mut self, schema: &mut crate::Value) -> Result<()> {
+        self.get_by_schema_with_utf8(schema, true)
+    }
+
+    pub(crate) fn get_by_schema_with_utf8(
+        &mut self,
+        schema: &mut crate::Value,
+        validate_utf8: bool,
+    ) -> Result<()> {
         if !schema.is_object() {
             return perr!(
                 self,
@@ -2150,11 +2402,18 @@ where
             );
         }
 
+        let template = schema.clone();
         let mut strbuf = Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY);
-        self.get_by_schema_rec(schema, &mut strbuf)
+        self.get_by_schema_rec(&template, schema, &mut strbuf, validate_utf8)
     }
 
-    fn get_by_schema_rec(&mut self, schema: &mut crate::Value, strbuf: &mut Vec<u8>) -> Result<()> {
+    fn get_by_schema_rec(
+        &mut self,
+        template: &crate::Value,
+        schema: &mut crate::Value,
+        strbuf: &mut Vec<u8>,
+        validate_utf8: bool,
+    ) -> Result<()> {
         let ch = self.skip_space_peek();
         if ch.is_none() {
             return perr!(self, EofWhileParsing);
@@ -2163,18 +2422,21 @@ where
         let mut should_replace = true;
         let start = self.read.index();
 
-        match (schema.as_object_mut(), ch) {
-            (Some(object), Some(b'{')) => {
-                let mut key_values = HashMap::new();
-                for (key, value) in object.iter_mut() {
-                    key_values.insert(key, value);
-                }
-
-                // We should replace the schema object if the object is empty
-                should_replace = key_values.is_empty();
+        match (crate::JsonContainerTrait::as_object(template), ch) {
+            (Some(tmpl_obj), Some(b'{')) => {
+                // We should replace the schema object if the template object is empty
+                should_replace = tmpl_obj.is_empty();
                 if should_replace {
                     self.skip_one(true)?;
                 } else {
+                    if !schema.is_object() {
+                        *schema = template.clone();
+                    }
+                    let object = schema.as_object_mut().expect("schema must be object");
+                    let mut key_values = HashMap::new();
+                    for (key, value) in object.iter_mut() {
+                        key_values.insert(key, value);
+                    }
                     self.read.eat(1);
                     match self.skip_space() {
                         Some(b'"') => {}
@@ -2185,10 +2447,22 @@ where
                     }
 
                     loop {
-                        let key = self.parse_str(strbuf)?;
+                        let val_hit = if validate_utf8 {
+                            let raw_key = self.parse_string_raw(strbuf)?;
+                            let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
+                            tmpl_obj.get(&key).zip(key_values.get_mut(key))
+                        } else {
+                            let key = self.parse_str(strbuf)?;
+                            tmpl_obj
+                                .get(&key.deref())
+                                .zip(key_values.get_mut(key.deref()))
+                        };
                         self.parse_object_clo()?;
-                        if let Some(val) = key_values.get_mut(key.deref()) {
-                            self.get_by_schema_rec(val, strbuf)?;
+                        if let Some((tmpl, val)) = val_hit {
+                            self.enter_nested()?;
+                            let result = self.get_by_schema_rec(tmpl, val, strbuf, validate_utf8);
+                            self.leave_nested();
+                            result?;
                         } else {
                             self.skip_one(true)?;
                         }

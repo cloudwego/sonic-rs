@@ -72,6 +72,38 @@ impl Default for OwnedLazyValue {
 }
 
 impl OwnedLazyValue {
+    /// Return the raw JSON text if this value still retains its raw (lazy)
+    /// representation. Returns `None` if the value was constructed from a
+    /// parsed Rust value or converted in-place to a parsed representation
+    /// (for example via mutable access such as
+    /// [`as_object_mut`](crate::JsonValueMutTrait::as_object_mut)).
+    ///
+    /// Note that read-only accessors (such as [`get`](crate::JsonValueTrait::get) or
+    /// [`as_array`](crate::JsonContainerTrait::as_array)) cache the parsed result
+    /// internally while keeping the original raw text, so `as_raw_str` continues
+    /// to return `Some`.
+    ///
+    /// This is the owned counterpart to [`LazyValue::as_raw_str`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sonic_rs::{get, OwnedLazyValue};
+    ///
+    /// let input = r#"{"a": [1, 2, 3], "s": "hello"}"#;
+    /// let own = OwnedLazyValue::from(get(input, &["a"]).unwrap());
+    /// assert_eq!(own.as_raw_str(), Some("[1, 2, 3]"));
+    /// let own_s = OwnedLazyValue::from(get(input, &["s"]).unwrap());
+    /// assert_eq!(own_s.as_raw_str(), Some("\"hello\""));
+    /// ```
+    pub fn as_raw_str(&self) -> Option<&str> {
+        match &self.0 {
+            LazyPacked::Raw(raw) => Some(raw.raw.as_str()),
+            LazyPacked::NonEscStrRaw(raw) => Some(raw.as_str()),
+            LazyPacked::Parsed(_) => None,
+        }
+    }
+
     pub(crate) fn from_non_esc_str(raw: FastStr) -> Self {
         Self(LazyPacked::NonEscStrRaw(raw))
     }
@@ -130,7 +162,7 @@ impl Drop for LazyRaw {
 
 impl Debug for LazyRaw {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ptr = self.parsed.load(Ordering::Relaxed);
+        let ptr = self.parsed.load(Ordering::Acquire);
         let s = if ptr.is_null() {
             "<nill>".to_string()
         } else {
@@ -231,25 +263,32 @@ impl LazyRaw {
     }
 
     fn as_raw_number(&self) -> Option<RawNumber> {
-        if self.raw.as_bytes()[0] == b'-' || self.raw.as_bytes()[0].is_ascii_digit() {
-            Some(RawNumber::from_faststr(self.raw.clone()))
+        let trimmed = self.raw.trim_end_matches([' ', '\t', '\r', '\n']);
+        if trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'-' || b.is_ascii_digit())
+        {
+            Some(RawNumber::from_faststr(FastStr::new(trimmed)))
         } else {
             None
         }
     }
 
     fn get_type(&self) -> JsonType {
-        match self.raw.as_bytes()[0] {
-            b'-' | b'0'..=b'9' => JsonType::Number,
-            b'"' => JsonType::String,
-            b'[' => JsonType::Array,
-            b'{' => JsonType::Object,
+        match self.raw.as_bytes().first().copied() {
+            Some(b'-' | b'0'..=b'9') => JsonType::Number,
+            Some(b'"') => JsonType::String,
+            Some(b'[') => JsonType::Array,
+            Some(b'{') => JsonType::Object,
+            Some(b't' | b'f') => JsonType::Boolean,
+            Some(b'n') => JsonType::Null,
             _ => unreachable!("invalid raw json value"),
         }
     }
 
     fn clone_lazyraw(&self) -> std::result::Result<LazyRaw, Parsed> {
-        let parsed = self.parsed.load(Ordering::Relaxed);
+        let parsed = self.parsed.load(Ordering::Acquire);
         if parsed.is_null() {
             Ok(LazyRaw {
                 raw: self.raw.clone(),
@@ -378,6 +417,7 @@ impl JsonValueTrait for OwnedLazyValue {
     fn as_raw_number(&self) -> Option<crate::RawNumber> {
         match &self.0 {
             LazyPacked::Raw(raw) => raw.as_raw_number(),
+            LazyPacked::Parsed(Parsed::Number(n)) => Some(crate::RawNumber::new(&n.to_string())),
             _ => None,
         }
     }
@@ -539,14 +579,18 @@ impl OwnedLazyValue {
             JsonSlice::FastStr(f) => f.clone(),
         };
 
-        if status == HasEsc::None {
-            Self(LazyPacked::NonEscStrRaw(raw))
-        } else {
-            Self(LazyPacked::Raw(LazyRaw {
-                raw,
-                parsed: AtomicPtr::new(std::ptr::null_mut()),
-            }))
+        match raw.as_bytes().first().copied() {
+            Some(b't') => return Self(LazyPacked::Parsed(Parsed::Bool(true))),
+            Some(b'f') => return Self(LazyPacked::Parsed(Parsed::Bool(false))),
+            Some(b'n') => return Self(LazyPacked::Parsed(Parsed::Null)),
+            Some(b'"') if status == HasEsc::None => return Self(LazyPacked::NonEscStrRaw(raw)),
+            _ => {}
         }
+
+        Self(LazyPacked::Raw(LazyRaw {
+            raw,
+            parsed: AtomicPtr::new(std::ptr::null_mut()),
+        }))
     }
 
     fn get_mut_from_raw<I: Index>(&mut self, index: I) -> Option<&mut Self> {
@@ -579,8 +623,12 @@ impl OwnedLazyValue {
 impl<'de> From<LazyValue<'de>> for OwnedLazyValue {
     fn from(lv: LazyValue<'de>) -> Self {
         let raw = lv.raw.as_faststr();
-        if lv.inner.no_escaped() && raw.as_bytes()[0] == b'"' {
-            return Self(LazyPacked::NonEscStrRaw(raw));
+        match raw.as_bytes().first().copied() {
+            Some(b't') => return Self(LazyPacked::Parsed(Parsed::Bool(true))),
+            Some(b'f') => return Self(LazyPacked::Parsed(Parsed::Bool(false))),
+            Some(b'n') => return Self(LazyPacked::Parsed(Parsed::Null)),
+            Some(b'"') if lv.inner.no_escaped() => return Self(LazyPacked::NonEscStrRaw(raw)),
+            _ => {}
         }
 
         Self(LazyPacked::Raw(LazyRaw {
@@ -592,7 +640,10 @@ impl<'de> From<LazyValue<'de>> for OwnedLazyValue {
 
 impl Display for OwnedLazyValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:?}", crate::to_string(self))
+        match crate::to_string(self) {
+            Ok(s) => f.write_str(&s),
+            Err(_) => Err(fmt::Error),
+        }
     }
 }
 
@@ -924,6 +975,35 @@ mod test {
 
         assert_eq!(to_string(&root).unwrap(), to_string(&root2).unwrap());
         assert_eq!(to_string(&root).unwrap(), to_string(&root3).unwrap());
+    }
+
+    #[test]
+    fn test_owned_as_raw_str() {
+        let input = r#"{"a": [1, 2, 3], "s": "hello", "esc": "a\"b", "n": 42}"#;
+
+        let mut arr = OwnedLazyValue::from(get(input, ["a"]).unwrap());
+        assert_eq!(arr.as_raw_str(), Some("[1, 2, 3]"));
+        // Read-only access caches parsed form while retaining raw text.
+        assert_eq!(arr.get(0).as_i64(), Some(1));
+        assert_eq!(arr.as_raw_str(), Some("[1, 2, 3]"));
+        // Mutable access converts in-place to Parsed, dropping raw text.
+        assert!(arr.as_array_mut().is_some());
+        assert_eq!(arr.as_raw_str(), None);
+
+        // Non-escaped strings are stored in LazyPacked::NonEscStrRaw.
+        let s = OwnedLazyValue::from(get(input, ["s"]).unwrap());
+        assert_eq!(s.as_raw_str(), Some("\"hello\""));
+        assert_eq!(s.as_str(), Some("hello"));
+
+        // Escaped strings and numbers are stored in LazyPacked::Raw.
+        let esc = OwnedLazyValue::from(get(input, ["esc"]).unwrap());
+        assert_eq!(esc.as_raw_str(), Some(r#""a\"b""#));
+        let n = OwnedLazyValue::from(get(input, ["n"]).unwrap());
+        assert_eq!(n.as_raw_str(), Some("42"));
+
+        // Directly constructed parsed values return None.
+        assert_eq!(OwnedLazyValue::default().as_raw_str(), None);
+        assert_eq!(OwnedLazyValue::from(true).as_raw_str(), None);
     }
 
     #[test]

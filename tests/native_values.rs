@@ -50,3 +50,17 @@ fn native_entry_points_check_the_entire_document() {
     assert!(parse_owned_lazy_value(input).is_err());
     assert!(from_slice::<Vec<OwnedLazyValue>>(b"[\"\xff\"]").is_err());
 }
+
+#[test]
+fn invalid_trailing_bytes_are_rejected_after_offset_mapping() {
+    for input in [
+        b"0\xff".as_slice(),
+        b"0\xff\xff",
+        b"\"\xff\" \xff",
+        b"[]\xe2\x82",
+    ] {
+        assert!(parse_value(input).is_err());
+        assert!(parse_owned_lazy_value(input).is_err());
+        assert!(from_slice::<Value>(input).is_err());
+    }
+}

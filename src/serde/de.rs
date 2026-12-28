@@ -1,7 +1,7 @@
 //! Deserialize JSON data to a Rust data structure.
 
 // The code is cloned from [serde_json](https://github.com/serde-rs/json) and modified necessary parts.
-use std::{marker::PhantomData, sync::Arc};
+use std::marker::PhantomData;
 
 use serde::{
     de::{self, Expected, Unexpected},
@@ -18,7 +18,7 @@ use crate::{
     parser::{as_str, ParseStatus, ParsedSlice, Parser, Reference},
     reader::{Read, Reader},
     serde::hand_off,
-    value::{node::Value, shared::Shared},
+    value::{node::Value, shared::SharedArena},
     JsonInput,
 };
 
@@ -28,19 +28,15 @@ use crate::{
 pub struct Deserializer<R> {
     pub(crate) parser: Parser<R>,
     scratch: Vec<u8>,
-    shared: Option<Arc<Shared>>, // the shared allocator for `Value`
+    shared: Option<SharedArena>, // unique writer handle to the shared allocator for `Value`
 }
 
 // some functions only used for struct visitors.
 impl<'de, R: Reader<'de>> Deserializer<R> {
     /// Create a new deserializer.
     pub fn new(read: R) -> Self {
-        Self::with_parser(Parser::new(read))
-    }
-
-    fn with_parser(parser: Parser<R>) -> Self {
         Self {
-            parser,
+            parser: Parser::new(read),
             scratch: Vec::new(),
             shared: Option::None,
         }
@@ -357,7 +353,6 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                         return Err(self.parser.error(ErrorCode::InvalidNumber));
                     }
                 }
-                Ok(())
             }
             Some(c) if c.is_ascii_digit() => {
                 buf.push(c as char);
@@ -366,10 +361,13 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                     self.parser.read.eat(1);
                     buf.push(c as char);
                 }
-                Ok(())
             }
-            _ => Err(self.parser.error(ErrorCode::InvalidNumber)),
+            _ => return Err(self.parser.error(ErrorCode::InvalidNumber)),
         }
+        if matches!(self.parser.read.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err(self.parser.error(ErrorCode::InvalidNumber));
+        }
+        Ok(())
     }
 
     fn deserialize_lazyvalue<V>(&mut self, visitor: V) -> Result<V::Value>
@@ -377,31 +375,45 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         let (raw, status) = self.parser.skip_one(true)?;
+        if self.parser.read.next_invalid_utf8() < self.parser.read.index() {
+            self.parser.read.check_utf8_final()?;
+        }
+        let s = as_str(raw);
+        let _guard = crate::lazyvalue::de::TrustedSliceGuard::enter(s);
         if status == ParseStatus::HasEscaped {
-            visitor.visit_str(as_str(raw))
+            visitor.visit_str(s)
         } else {
-            visitor.visit_borrowed_str(as_str(raw))
+            visitor.visit_borrowed_str(s)
         }
     }
 
-    fn read_value(&mut self) -> Result<Value> {
-        if self.parser.read.index() == 0 {
-            return self.parser.read_root_value();
-        }
-        let mut val = Value::new();
-        let shared = unsafe {
-            let shared = self
-                .shared
-                .get_or_insert_with(|| Arc::new(Shared::default()));
-            let ptr = Arc::as_ptr(shared);
-            // Expose Arc allocation provenance for pack_shared's
-            // Arc::increment_strong_count (needs access via with_exposed_provenance).
-            ptr.expose_provenance();
-            &mut *(ptr as *mut _)
+    fn deserialize_owned_lazyvalue<V>(&mut self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        hand_off::hand_off(self.parser.get_owned_lazyvalue(true)?, visitor)
+    }
+
+    fn deserialize_value<V>(&mut self, visitor: V) -> Result<V::Value>
+    where
+        V: de::Visitor<'de>,
+    {
+        let val = if self.parser.read.index() == 0 {
+            self.parser.read_root_value()?
+        } else {
+            // Reuse a single `SharedArena` across nested/streamed `Value`s without ever forming
+            // `&mut Shared` while `Arc<Shared>` is shared (`strong_count > 1`). Reset in place
+            // when uniquely owned or rotate past the byte cap to bound long-stream memory.
+            let arena = self.shared.get_or_insert_with(SharedArena::new);
+            arena.prepare_for_next();
+            // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
+            // copy
+            let mut val = Value::new();
+            val.parse_without_padding(arena, &mut self.scratch, &mut self.parser)?;
+            val
         };
-        // Nested values share this document's arena and parse from the current cursor.
-        val.parse_without_padding(shared, &mut self.scratch, &mut self.parser)?;
-        Ok(val)
+
+        hand_off::hand_off(val, visitor)
     }
 
     // we deserialize json number from string or number types
@@ -434,6 +446,7 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
             _ => return Err(self.parser.error(ErrorCode::InvalidNumber)),
         };
 
+        let _guard = crate::serde::rawnumber::TrustedNumberGuard::enter(raw);
         visitor.visit_borrowed_str(raw)
     }
 }
@@ -543,7 +556,12 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
                 buf.push('-');
                 self.parser.read.eat(1);
             }
-            Some(_) => {}
+            Some(b'0'..=b'9') => {}
+            Some(peek) => {
+                self.parser.read.eat(1);
+                let err = self.peek_invalid_type(peek, &visitor);
+                return self.fix_position(Err(err));
+            }
             None => {
                 return Err(self.parser.error(ErrorCode::EofWhileParsing));
             }
@@ -567,9 +585,19 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
     {
         match self.parser.skip_space_peek() {
             Some(b'-') => {
+                // Validate that this is actually a negative number (not "-abc") before
+                // reporting NumberOutOfRange.
+                self.parser.read.eat(1);
+                let mut tmp = String::new();
+                tri!(self.scan_integer128(&mut tmp));
                 return Err(self.parser.error(ErrorCode::NumberOutOfRange));
             }
-            Some(_) => {}
+            Some(b'0'..=b'9') => {}
+            Some(peek) => {
+                self.parser.read.eat(1);
+                let err = self.peek_invalid_type(peek, &visitor);
+                return self.fix_position(Err(err));
+            }
             None => {
                 return Err(self.parser.error(ErrorCode::EofWhileParsing));
             }
@@ -712,9 +740,9 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
             } else if name == crate::lazyvalue::TOKEN {
                 return self.deserialize_lazyvalue(visitor);
             } else if name == crate::lazyvalue::OWNED_LAZY_VALUE_TOKEN {
-                return hand_off::hand_off(self.parser.get_owned_lazyvalue(true)?, visitor);
+                return self.deserialize_owned_lazyvalue(visitor);
             } else if name == crate::value::de::TOKEN {
-                return hand_off::hand_off(self.read_value()?, visitor);
+                return self.deserialize_value(visitor);
             }
         }
 
@@ -841,8 +869,15 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
                     None => Err(self.parser.error(ErrorCode::EofWhileParsing)),
                 }
             }
-            Some(b'"') => visitor.visit_enum(UnitVariantAccess::new(self)),
-            Some(_) => Err(self.parser.error(ErrorCode::InvalidJsonValue)),
+            Some(b'"') => {
+                let res = visitor.visit_enum(UnitVariantAccess::new(self));
+                self.fix_position(res)
+            }
+            Some(peek) => {
+                self.parser.read.eat(1);
+                let err = self.peek_invalid_type(peek, &visitor);
+                self.fix_position(Err(err))
+            }
             None => Err(self.parser.error(ErrorCode::EofWhileParsing)),
         }
     }
@@ -1102,45 +1137,110 @@ struct MapKey<'a, R: 'a> {
     de: &'a mut Deserializer<R>,
 }
 
+fn parse_escaped_number_key<'de, V: de::Visitor<'de>>(
+    key_str: &str,
+    visitor: V,
+    mode: u8,
+) -> Result<V::Value> {
+    let bytes = key_str.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(Error::syntax(ErrorCode::ExpectedNumericKey, b"", 0));
+    };
+    if !matches!(first, b'0'..=b'9' | b'-') {
+        return Err(Error::syntax(ErrorCode::ExpectedNumericKey, b"", 0));
+    }
+    match mode {
+        0 => {
+            let neg = first == b'-';
+            let mut idx = usize::from(neg);
+            let num = sonic_number::parse_number(bytes, &mut idx, neg)
+                .map_err(|e| Error::syntax(e.into(), bytes, idx))?;
+            if idx != bytes.len() {
+                return Err(Error::syntax(ErrorCode::ExpectedNumericKey, bytes, idx));
+            }
+            match num {
+                ParserNumber::Float(v) => visitor.visit_f64(v),
+                ParserNumber::Unsigned(v) => visitor.visit_u64(v),
+                ParserNumber::Signed(v) => visitor.visit_i64(v),
+            }
+        }
+        1 => {
+            let neg = first == b'-';
+            let mut idx = usize::from(neg);
+            let f = sonic_number::parse_float32(bytes, &mut idx, neg)
+                .map_err(|e| Error::syntax(e.into(), bytes, idx))?;
+            if idx != bytes.len() {
+                return Err(Error::syntax(ErrorCode::ExpectedNumericKey, bytes, idx));
+            }
+            visitor.visit_f32(f)
+        }
+        2 | 3 => {
+            let neg = first == b'-';
+            let digits = if neg { &bytes[1..] } else { bytes };
+            if digits.is_empty()
+                || !digits.iter().all(|b| b.is_ascii_digit())
+                || (digits.len() > 1 && digits[0] == b'0')
+            {
+                return Err(Error::syntax(ErrorCode::InvalidNumber, bytes, 0));
+            }
+            if mode == 2 {
+                let v: i128 = key_str
+                    .parse()
+                    .map_err(|_| Error::syntax(ErrorCode::NumberOutOfRange, bytes, 0))?;
+                visitor.visit_i128(v)
+            } else {
+                if neg {
+                    return Err(Error::syntax(ErrorCode::NumberOutOfRange, bytes, 0));
+                }
+                let v: u128 = key_str
+                    .parse()
+                    .map_err(|_| Error::syntax(ErrorCode::NumberOutOfRange, bytes, 0))?;
+                visitor.visit_u128(v)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 macro_rules! deserialize_numeric_key {
     ($method:ident) => {
-        fn $method<V>(self, visitor: V) -> Result<V::Value>
-        where
-            V: de::Visitor<'de>,
-        {
-            // The key text must be the number itself: `deserialize_number` skips leading
-            // whitespace, which is not part of a numeric key (`{" 1": 0}` is not key 1).
-            match self.de.parser.read.peek() {
-                Some(b'0'..=b'9' | b'-') => {}
-                _ => return Err(self.de.parser.error(ErrorCode::ExpectedNumericKey)),
-            }
-
-            let value = tri!(self.de.deserialize_number(visitor));
-            if self.de.parser.read.next() != Some(b'"') {
-                return Err(self.de.parser.error(ErrorCode::ExpectedQuote));
-            }
-
-            Ok(value)
-        }
+        deserialize_numeric_key!($method, deserialize_number, 0);
     };
 
-    ($method:ident, $delegate:ident) => {
+    ($method:ident, $delegate:ident, $mode:expr) => {
         fn $method<V>(self, visitor: V) -> Result<V::Value>
         where
             V: de::Visitor<'de>,
         {
-            match self.de.parser.read.peek() {
-                Some(b'0'..=b'9' | b'-') => {}
-                _ => return Err(self.de.parser.error(ErrorCode::ExpectedNumericKey)),
+            let start_idx = self.de.parser.read.index();
+            if matches!(self.de.parser.read.peek(), Some(b'0'..=b'9' | b'-')) {
+                let rem = self.de.parser.read.as_u8_slice();
+                let mut has_escape = false;
+                for &b in &rem[start_idx..] {
+                    if b == b'"' {
+                        break;
+                    }
+                    if b == b'\\' {
+                        has_escape = true;
+                        break;
+                    }
+                }
+                if !has_escape {
+                    let value = tri!(self.de.$delegate(visitor));
+                    if self.de.parser.read.next() != Some(b'"') {
+                        return Err(self.de.parser.error(ErrorCode::ExpectedQuote));
+                    }
+                    return Ok(value);
+                }
+            } else if self.de.parser.read.peek() != Some(b'\\') {
+                return Err(self.de.parser.error(ErrorCode::ExpectedNumericKey));
             }
 
-            let value = tri!(self.de.$delegate(visitor));
-
-            if self.de.parser.read.next() != Some(b'"') {
-                return Err(self.de.parser.error(ErrorCode::ExpectedQuote));
-            }
-
-            Ok(value)
+            self.de.scratch.clear();
+            let key_ref = tri!(self.de.parser.parse_str(&mut self.de.scratch));
+            let key_str: &str = &key_ref;
+            parse_escaped_number_key(key_str, visitor, $mode)
+                .map_err(|err| self.de.parser.fix_position(err))
         }
     };
 }
@@ -1167,19 +1267,42 @@ where
     deserialize_numeric_key!(deserialize_i16);
     deserialize_numeric_key!(deserialize_i32);
     deserialize_numeric_key!(deserialize_i64);
-    deserialize_numeric_key!(deserialize_i128, deserialize_i128);
+    deserialize_numeric_key!(deserialize_i128, deserialize_i128, 2);
     deserialize_numeric_key!(deserialize_u8);
     deserialize_numeric_key!(deserialize_u16);
     deserialize_numeric_key!(deserialize_u32);
     deserialize_numeric_key!(deserialize_u64);
-    deserialize_numeric_key!(deserialize_u128, deserialize_u128);
-    deserialize_numeric_key!(deserialize_f32, deserialize_f32);
+    deserialize_numeric_key!(deserialize_u128, deserialize_u128, 3);
+    deserialize_numeric_key!(deserialize_f32, deserialize_f32, 1);
     deserialize_numeric_key!(deserialize_f64);
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
+        let start_idx = self.de.parser.read.index();
+        let rem = self.de.parser.read.as_u8_slice();
+        let mut has_escape = false;
+        for &b in &rem[start_idx..] {
+            if b == b'"' {
+                break;
+            }
+            if b == b'\\' {
+                has_escape = true;
+                break;
+            }
+        }
+        if has_escape {
+            self.de.scratch.clear();
+            let key_ref = tri!(self.de.parser.parse_str(&mut self.de.scratch));
+            let key_str: &str = &key_ref;
+            let res = match key_str {
+                "true" => visitor.visit_bool(true),
+                "false" => visitor.visit_bool(false),
+                other => Err(de::Error::invalid_type(Unexpected::Str(other), &visitor)),
+            };
+            return res.map_err(|err| self.de.parser.fix_position(err));
+        }
         let mut value = match self.de.parser.read.next() {
             Some(b't') => {
                 tri!(self.de.parser.parse_literal("rue"));
@@ -1259,10 +1382,38 @@ where
 }
 //////////////////////////////////////////////////////////////////////////////
 
-fn from_trait<'de, R: Reader<'de>, T: de::Deserialize<'de>>(read: R) -> Result<T> {
-    let mut de = Deserializer::with_parser(Parser::for_document(read)?);
-    let value = T::deserialize(&mut de)?;
-    de.parser.finish_document()?;
+fn from_trait<'de, R, T>(read: R) -> Result<T>
+where
+    R: Reader<'de>,
+    T: de::Deserialize<'de>,
+{
+    // check JSON size, because the design of `sonic_rs::Value`, parsing JSON larger than 4 GB is
+    // not supported
+    let len = read.as_u8_slice().len();
+    if len > u32::MAX as _ {
+        return Err(crate::error::make_error(format!(
+            "Only support JSON less than 4 GB, the input JSON is too large here, len is {len}"
+        )));
+    }
+
+    let mut de = Deserializer::new(read);
+    #[cfg(feature = "arbitrary_precision")]
+    {
+        de = de.use_rawnumber();
+    }
+
+    #[cfg(feature = "utf8_lossy")]
+    {
+        de = de.utf8_lossy();
+    }
+
+    let value = tri!(de::Deserialize::deserialize(&mut de));
+
+    // Make sure the whole stream has been consumed.
+    tri!(de.parser.parse_trailing());
+
+    // check invalid utf8
+    tri!(de.parser.read.check_utf8_final());
     Ok(value)
 }
 

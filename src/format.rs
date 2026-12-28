@@ -4,7 +4,11 @@
 
 use std::io::{self, Write};
 
-use crate::{serde::tri, util::string::format_string, writer::WriteExt};
+use crate::{
+    serde::tri,
+    util::string::{format_string, QUOTE_TAB},
+    writer::WriteExt,
+};
 
 /// This trait abstracts away serializing the JSON control characters, which allows the user to
 /// optionally pretty print the JSON output.
@@ -147,6 +151,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + Write,
     {
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot serialize non-finite f32",
+            ));
+        }
         #[cfg(feature = "non_trailing_zero")]
         {
             const F32_SAFE_GO_JSON_INT_MAX: f32 = {
@@ -200,6 +210,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + Write,
     {
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot serialize non-finite f64",
+            ));
+        }
         #[cfg(feature = "non_trailing_zero")]
         {
             const F64_SAFE_GO_JSON_INT_MAX: f64 = {
@@ -263,7 +279,12 @@ pub trait Formatter: Clone {
     where
         W: ?Sized + WriteExt,
     {
-        let buf = writer.reserve_with(value.len() * 6 + 32 + 3)?;
+        let required = value
+            .len()
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(32 + 3))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "string length overflow"))?;
+        let buf = writer.reserve_with(required)?;
         let cnt = format_string(value, buf, need_quote);
         unsafe { writer.flush_len(cnt)? };
         Ok(())
@@ -429,6 +450,45 @@ pub struct CompactFormatter;
 
 impl Formatter for CompactFormatter {}
 
+/// Compact formatter used by [`crate::to_writer_io`]. Strings are escaped straight into the
+/// writer instead of into space reserved with [`WriteExt::reserve_with`].
+#[derive(Clone, Copy)]
+pub(crate) struct StreamingFormatter;
+
+impl Formatter for StreamingFormatter {
+    fn write_string_fast<W: WriteExt + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        value: &str,
+        need_quote: bool,
+    ) -> io::Result<()> {
+        if need_quote {
+            writer.write_all(b"\"")?;
+        }
+        let bytes = value.as_bytes();
+        let mut start = 0;
+        for (at, byte) in bytes.iter().copied().enumerate() {
+            let (length, escaped) = &QUOTE_TAB[usize::from(byte)];
+            if *length == 0 {
+                continue;
+            }
+            // Escape bytes are ASCII, so these borrowed runs end on UTF-8 boundaries.
+            if start != at {
+                writer.write_all(&bytes[start..at])?;
+            }
+            writer.write_all(&escaped[..usize::from(*length)])?;
+            start = at + 1;
+        }
+        if start != bytes.len() {
+            writer.write_all(&bytes[start..])?;
+        }
+        if need_quote {
+            writer.write_all(b"\"")?;
+        }
+        Ok(())
+    }
+}
+
 /// This structure pretty prints a JSON value to make it human readable.
 #[derive(Clone, Debug)]
 pub struct PrettyFormatter<'a> {
@@ -475,7 +535,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + Write,
     {
-        self.current_indent -= 1;
+        self.current_indent = self.current_indent.saturating_sub(1);
 
         if self.has_value {
             tri!(writer.write_all(b"\n"));
@@ -518,7 +578,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + Write,
     {
-        self.current_indent -= 1;
+        self.current_indent = self.current_indent.saturating_sub(1);
 
         if self.has_value {
             tri!(writer.write_all(b"\n"));

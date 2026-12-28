@@ -14,7 +14,7 @@ pub use self::{
     number::{JsonNumberTrait, Number},
     rawnumber::RawNumber,
     ser::{
-        to_lazyvalue, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer,
+        to_lazyvalue, to_string, to_string_pretty, to_vec, to_vec_pretty, to_writer, to_writer_io,
         to_writer_pretty, Serializer,
     },
 };
@@ -632,9 +632,10 @@ mod test {
         ignored: IgnoredAny,
     }
 
-    fn gen_keys_json() -> String {
-        r#"
-        {   "invalid utf8 here": "invalid utf8 here",
+    fn gen_keys_json() -> Vec<u8> {
+        let mut out = Vec::new();
+        let raw = br#"
+        {   "invalid utf8 here": "valid value",
             "bytes": [1,2,3],
             "string": "hello",
 
@@ -668,11 +669,19 @@ mod test {
 
             "ignored": "ignored"
         }
-        "#
-        .to_string()
-        .replace("invalid utf8", unsafe {
-            std::str::from_utf8_unchecked(&[0xff, 0xff, 0xff][..])
-        })
+        "#;
+        let needle = b"invalid utf8";
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i..].starts_with(needle) {
+                out.extend_from_slice(&[0xff, 0xff, 0xff]);
+                i += needle.len();
+            } else {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+        out
     }
 
     impl<'de> serde::de::Deserialize<'de> for MapKeys<'de> {
@@ -737,9 +746,41 @@ mod test {
     #[test]
     fn test_parse_map_keys() {
         let s = gen_keys_json();
-        let expect: MapKeys = serde_json::from_str(&s).unwrap();
-        let got: MapKeys = crate::from_str(&s).unwrap();
+        let expect: MapKeys = serde_json::from_slice(&s).unwrap();
+        let got: MapKeys = crate::from_slice(&s).unwrap();
         assert_eq!(expect, got);
+    }
+
+    #[test]
+    fn test_skipped_string_validates_unicode_escape() {
+        // A string that is skipped (unknown field, IgnoredAny, lazy get) must still be valid
+        // JSON: `\u` needs four hex digits. It used to skip any five bytes after the backslash.
+        #[derive(Debug, Deserialize)]
+        struct S {
+            #[serde(default)]
+            _a: i64,
+        }
+        for json in [
+            r#"{"z":"\uf**k"}"#,
+            r#"{"z":"\u12"}"#,
+            r#"{"z":"\u12G4"}"#,
+            r#"{"z":"\u"}"#,
+        ] {
+            assert!(crate::from_str::<S>(json).is_err(), "struct: {json}");
+            assert!(
+                crate::from_str::<IgnoredAny>(json).is_err(),
+                "IgnoredAny: {json}"
+            );
+            assert!(crate::get(json, ["z"]).is_err(), "get: {json}");
+            assert!(
+                serde_json::from_str::<S>(json).is_err(),
+                "serde_json: {json}"
+            );
+        }
+        for json in [r#"{"z":"\u00e9\uD83D\uDE00"}"#, r#"{"z":"\uABCD"}"#] {
+            assert!(crate::from_str::<S>(json).is_ok(), "struct: {json}");
+            assert!(crate::get(json, ["z"]).is_ok(), "get: {json}");
+        }
     }
 
     #[test]

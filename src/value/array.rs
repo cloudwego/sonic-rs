@@ -5,8 +5,6 @@ use std::{
     ops::{Deref, DerefMut, RangeBounds},
 };
 
-use ref_cast::RefCast;
-
 use super::node::ValueMut;
 use crate::{
     serde::tri,
@@ -31,11 +29,36 @@ use crate::{
 /// let j = sonic_rs::json!([1, 2, 3]);
 /// assert_eq!(j.as_array().unwrap()[0], 1);
 /// ```
-#[derive(Debug, Eq, PartialEq, Clone, RefCast)]
+///
+/// Converting an arbitrary [`Value`] to `&Array` must go through
+/// [`crate::JsonContainerTrait::as_array`] (not `ref_cast::RefCast`):
+/// ```compile_fail,E0599
+/// use ref_cast::RefCast;
+/// use sonic_rs::{from_str, Array, Value};
+///
+/// let v: Value = from_str("\"not an array\"").unwrap();
+/// let _ = Array::ref_cast(&v);
+/// ```
+#[derive(Debug, Eq, PartialEq, Clone)]
 #[repr(transparent)]
 pub struct Array(pub(crate) Value);
 
 impl Array {
+    /// # Safety
+    /// Caller must ensure `v.is_array()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_ref(v: &Value) -> &Self {
+        debug_assert!(v.is_array());
+        &*(v as *const Value as *const Self)
+    }
+
+    /// # Safety
+    /// Caller must ensure `v.is_array()`.
+    #[inline]
+    pub(crate) unsafe fn from_value_mut(v: &mut Value) -> &mut Self {
+        debug_assert!(v.is_array());
+        &mut *(v as *mut Value as *mut Self)
+    }
     /// Returns the inner [`Value`].
     #[inline]
     pub fn into_value(self) -> Value {
@@ -75,9 +98,11 @@ impl Array {
     /// Panics if the new capacity exceeds `isize::MAX` bytes.
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut array = Self::new();
-        array.reserve(capacity);
-        array
+        if capacity == 0 {
+            Self::new()
+        } else {
+            Array(Value::new_array_with(capacity))
+        }
     }
 
     /// Reserves capacity for at least `additional` more elements to be inserted
@@ -652,17 +677,17 @@ pub struct IntoIter {
 impl IntoIter {
     pub fn as_mut_slice(&mut self) -> &mut [Value] {
         if let ValueMut::Array(array) = self.array.0.as_mut() {
-            array.as_mut_slice()
+            &mut array.as_mut_slice()[self.index..self.len]
         } else {
             panic!("Array::as_mut_slice: not an array");
         }
     }
 
     pub fn as_slice(&self) -> &[Value] {
-        if let ValueRefInner::Array(array) = self.array.0.as_ref2() {
-            array
-        } else {
-            panic!("Array::as_slice: not an array");
+        match self.array.0.as_ref2() {
+            ValueRefInner::Array(array) => &array[self.index..self.len],
+            ValueRefInner::EmptyArray => &[],
+            _ => panic!("Array::as_slice: not an array"),
         }
     }
 }

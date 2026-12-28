@@ -61,27 +61,20 @@ impl<'de, R: Reader<'de>> Parser<R> {
     }
 
     pub(crate) fn read_root_value(&mut self) -> Result<Value> {
-        debug_assert_eq!(self.read.index(), 0);
         let mut val = Value::new();
+        // will parse the JSON inplace
         let cfg = self.cfg;
         let json = self.read.as_u8_slice();
 
+        // get n to check trailing characters in later
         if cfg.utf8_lossy && self.read.next_invalid_utf8() != usize::MAX {
             // repr the invalid utf8, not need to care about the invalid UTF8 char in non-string
             // parts, it will cause errors when parsing.
             let lossy = String::from_utf8_lossy(json);
             let n = val.parse_with_padding(lossy.as_bytes(), cfg)?;
-            // `n` is an offset into the lossy copy, where every invalid sequence became the
-            // 3-byte U+FFFD, so it is not an offset into `json`. What follows the value is
-            // the same in both (whitespace or trailing characters; invalid UTF-8 there is a
-            // trailing-character error either way), so count it from the end.
-            // `n` past the end means the parser ran into the padding (unterminated input):
-            // keep it past the end of `json` by the same amount, so that is still reported.
-            let consumed = if n >= lossy.len() {
-                json.len() + (n - lossy.len())
-            } else {
-                json.len() - (lossy.len() - n)
-            };
+            // Map byte offset `n` in `lossy` (where each invalid UTF-8 chunk expanded to
+            // the 3-byte U+FFFD) back to the exact byte offset in `json`.
+            let consumed = map_lossy_offset(json, n, lossy.len());
             self.read.eat(consumed);
             // the invalid UTF-8 inside the value has been replaced: look for it only in the
             // part that is still to be read (if any; past the end is reported as EOF)
@@ -89,9 +82,56 @@ impl<'de, R: Reader<'de>> Parser<R> {
                 self.read.check_invalid_utf8();
             }
         } else {
-            let n = val.parse_with_padding(json, cfg)?;
-            self.read.eat(n);
+            let invalid_pos = self.read.next_invalid_utf8();
+            if invalid_pos != usize::MAX {
+                // Only feed the valid UTF-8 prefix into `parse_with_padding` so
+                // `from_utf8_unchecked` inside string parsing NEVER observes invalid
+                // UTF-8 bytes before returning an error.
+                let valid_prefix = &json[..invalid_pos.min(json.len())];
+                match val.parse_with_padding(valid_prefix, cfg) {
+                    Ok(n) => {
+                        if n > valid_prefix.len() {
+                            self.read.check_utf8_final()?;
+                        }
+                        self.read.eat(n);
+                    }
+                    Err(err) => {
+                        if err.is_eof() || err.offset() >= valid_prefix.len() {
+                            self.read.check_utf8_final()?;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                let n = val.parse_with_padding(json, cfg)?;
+                self.read.eat(n);
+            }
         }
         Ok(val)
     }
+}
+
+fn map_lossy_offset(json: &[u8], lossy_offset: usize, lossy_len: usize) -> usize {
+    if lossy_offset >= lossy_len {
+        return json.len() + (lossy_offset - lossy_len);
+    }
+    let mut l_pos = 0usize;
+    let mut j_pos = 0usize;
+    for chunk in json.utf8_chunks() {
+        let vlen = chunk.valid().len();
+        if lossy_offset <= l_pos + vlen {
+            return j_pos + (lossy_offset - l_pos);
+        }
+        l_pos += vlen;
+        j_pos += vlen;
+        let ilen = chunk.invalid().len();
+        if ilen > 0 {
+            if lossy_offset <= l_pos + 3 {
+                return j_pos;
+            }
+            l_pos += 3;
+            j_pos += ilen;
+        }
+    }
+    json.len()
 }
