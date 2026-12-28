@@ -358,6 +358,36 @@ mod tests {
     use super::parse_decimal;
 
     #[test]
+    fn decimal_point_matches_slow_path_boundaries() {
+        for (digits, base) in [("1", 1i128), ("123.45", 3), ("0.001", -2)] {
+            for exp in [
+                -10_000_000_000_000_000_000i128,
+                -10_000,
+                -326 - base,
+                -325 - base,
+                -324 - base,
+                309 - base,
+                310 - base,
+                311 - base,
+                10_000,
+                10_000_000_000_000_000_000,
+            ] {
+                let input = std::format!("{digits}e{exp}");
+                let expected = match base + exp {
+                    ..=-325 => -325,
+                    310.. => 310,
+                    point => point as i32,
+                };
+                assert_eq!(
+                    parse_decimal(input.as_bytes()).decimal_point,
+                    expected,
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn decimal_point_cancels_before_clamping() {
         let mut s = String::from("0.");
         s.push_str(&"0".repeat(70_000));
