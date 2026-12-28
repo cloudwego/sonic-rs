@@ -1,11 +1,63 @@
 use ::serde::{
     de, de::Visitor, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer,
 };
-use ::std::fmt;
+use ::std::{cell::Cell, fmt};
 use faststr::FastStr;
 
 use super::number::Number;
-use crate::{util::private::Sealed, Error, JsonNumberTrait};
+use crate::{parser::Parser, reader::Reader, util::private::Sealed, Error, JsonNumberTrait, Read};
+
+thread_local! {
+    static TRUSTED_RAW_NUMBER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+pub(crate) struct TrustedNumberGuard {
+    prev: Option<(usize, usize)>,
+}
+
+impl TrustedNumberGuard {
+    #[inline]
+    pub(crate) fn enter(s: &str) -> Self {
+        let key = Some((s.as_ptr() as usize, s.len()));
+        let prev = TRUSTED_RAW_NUMBER.with(|c| c.replace(key));
+        Self { prev }
+    }
+}
+
+impl Drop for TrustedNumberGuard {
+    #[inline]
+    fn drop(&mut self) {
+        TRUSTED_RAW_NUMBER.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+fn consume_trusted_number(s: &str) -> bool {
+    let key = (s.as_ptr() as usize, s.len());
+    TRUSTED_RAW_NUMBER.with(|c| {
+        if c.get() == Some(key) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn validate_external_raw_number<E: de::Error>(raw: &str) -> Result<&str, E> {
+    let mut parser = Parser::new(Read::from(raw));
+    let Some(first) = parser.read.next() else {
+        return Err(E::custom("empty raw number"));
+    };
+    if !(first == b'-' || first.is_ascii_digit()) {
+        return Err(E::custom("invalid JSON number"));
+    }
+    let validated = parser.skip_number(first).map_err(E::custom)?;
+    if parser.read.remain() != 0 {
+        return Err(E::custom("trailing characters in raw number"));
+    }
+    Ok(validated)
+}
 
 /// Represents a JSON number with arbitrary precision, the underlying representation of a string,
 /// like as Golang `json.Number`.
@@ -65,11 +117,28 @@ impl<'de> Deserialize<'de> for RawNumber {
                 formatter.write_str("a JSON number")
             }
 
+            fn visit_str<E>(self, raw: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if consume_trusted_number(raw) {
+                    Ok(RawNumber::new(raw))
+                } else {
+                    let validated = validate_external_raw_number(raw)?;
+                    Ok(RawNumber::new(validated))
+                }
+            }
+
             fn visit_borrowed_str<E>(self, raw: &'de str) -> Result<Self::Value, E>
             where
                 E: de::Error,
             {
-                Ok(RawNumber::new(raw))
+                if consume_trusted_number(raw) {
+                    Ok(RawNumber::new(raw))
+                } else {
+                    let validated = validate_external_raw_number(raw)?;
+                    Ok(RawNumber::new(validated))
+                }
             }
         }
 
@@ -119,13 +188,16 @@ impl JsonNumberTrait for RawNumber {
     /// `is_u64` return false but this is not a guarantee in the future.
     #[inline]
     fn is_f64(&self) -> bool {
-        self.as_f64().is_some()
+        !self.is_i64() && !self.is_u64() && self.as_f64().is_some()
     }
 
     /// If the `Number` is an integer, represent it as i64 if possible. Returns
     /// None otherwise.
     #[inline]
     fn as_i64(&self) -> Option<i64> {
+        if self.n.as_str() == "-0" {
+            return None;
+        }
         self.n.parse().ok()
     }
 

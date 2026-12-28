@@ -182,7 +182,7 @@ macro_rules! impl_str_index {
                     let typ = v.get_type();
                     let (obj, mut dormant_obj) = DormantMutRef::new(v);
                     obj.as_object_mut()
-                        .expect(&format!("cannot access key in non-object value {:?}", typ))
+                        .unwrap_or_else(|| panic!("cannot access key in non-object value {:?}", typ))
                         .0
                         .get_key_mut(*self).unwrap_or_else(|| {
                             let o =  unsafe { dormant_obj.reborrow() };

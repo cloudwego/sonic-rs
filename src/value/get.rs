@@ -1,6 +1,4 @@
-use crate::{
-    parser::Parser, reader::Reader, util::utf8::from_utf8, value::Value, JsonInput, Read, Result,
-};
+use crate::{parser::Parser, util::utf8::from_utf8, value::Value, JsonInput, Read, Result};
 
 /// get_by_schema returns new Value from the given schema and json data
 ///
@@ -54,10 +52,9 @@ pub fn get_by_schema<'de, Input: JsonInput<'de>>(json: Input, mut schema: Value)
     let mut parser = Parser::new(reader);
     parser.get_by_schema_with_utf8(&mut schema, json.need_utf8_valid())?;
 
-    // validate only the consumed prefix (O(consumed), not O(total input))
-    let index = parser.read.index();
+    parser.parse_trailing()?;
     if json.need_utf8_valid() {
-        from_utf8(&slice[..index])?;
+        from_utf8(slice)?;
     }
     Ok(schema)
 }
