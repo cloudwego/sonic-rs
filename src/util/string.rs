@@ -732,13 +732,14 @@ mod test {
 
     #[test]
     fn test_format_string_exhaustive_tails_and_escapes() {
-        let mut dst = vec![MaybeUninit::<u8>::uninit(); 1024];
+        let mut dst = vec![MaybeUninit::<u8>::uninit(); if cfg!(miri) { 512 } else { 1024 }];
         let check = |s: &str, dst: &mut [MaybeUninit<u8>]| {
             let want_quoted = serde_json::to_string(s).unwrap();
             let want_unquoted = &want_quoted[1..want_quoted.len() - 1];
             for (need_quote, want) in [(true, want_quoted.as_str()), (false, want_unquoted)] {
-                dst.fill(MaybeUninit::new(0xA5));
-                let n = format_string(s, dst, need_quote);
+                let needed = s.len() * 6 + 35;
+                dst[..needed].fill(MaybeUninit::new(0xA5));
+                let n = format_string(s, &mut dst[..needed], need_quote);
                 let got = unsafe { std::slice::from_raw_parts(dst.as_ptr() as *const u8, n) };
                 assert_eq!(
                     std::str::from_utf8(got).unwrap(),
@@ -748,11 +749,33 @@ mod test {
             }
         };
 
-        for len in 0..=66 {
+        let lengths: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 3, 4, 7, 8, 15, 16, 17, 23, 24, 31, 32, 33, 48]
+        } else {
+            (0..=66).collect()
+        };
+        let escapes: &[char] = if cfg!(miri) {
+            &['"', '\\', '\x1f']
+        } else {
+            &['"', '\\', '\n', '\0', '\x1f']
+        };
+
+        for len in lengths {
             let base = "a".repeat(len);
             check(&base, &mut dst);
-            for esc in ['"', '\\', '\n', '\0', '\x1f'] {
-                for pos in 0..len {
+            let positions: Vec<usize> = if cfg!(miri) {
+                let mut ps = Vec::new();
+                for p in [0, 1, len / 2, len.saturating_sub(2), len.saturating_sub(1)] {
+                    if p < len && !ps.contains(&p) {
+                        ps.push(p);
+                    }
+                }
+                ps
+            } else {
+                (0..len).collect()
+            };
+            for &esc in escapes {
+                for &pos in &positions {
                     let mut s = base.clone();
                     s.replace_range(pos..pos + 1, &esc.to_string());
                     check(&s, &mut dst);

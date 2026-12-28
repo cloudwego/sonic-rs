@@ -509,7 +509,13 @@ where
 /// tree.add_path(["status"]);
 /// let mut scratch = Vec::new();
 /// let mut values: [Option<LazyValue<'_>>; 2] = [None, None];
-/// get_many_into(r#"{"value":7,"status":200}"#, &tree, &mut values, &mut scratch).unwrap();
+/// get_many_into(
+///     r#"{"value":7,"status":200}"#,
+///     &tree,
+///     &mut values,
+///     &mut scratch,
+/// )
+/// .unwrap();
 /// assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "7");
 /// assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "200");
 /// ```
@@ -787,7 +793,8 @@ mod test {
         )
     }
 
-    // Verify bounded stack usage: 2 MiB in release builds (unoptimized debug frames are much larger).
+    // Verify bounded stack usage: 2 MiB in release builds (unoptimized debug frames are much
+    // larger).
     #[cfg(not(target_family = "wasm"))]
     fn with_bounded_stack(f: impl FnOnce() + Send + 'static) {
         let stack_size = if cfg!(debug_assertions) {

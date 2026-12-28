@@ -75,7 +75,8 @@ impl OwnedLazyValue {
     /// Return the raw JSON text if this value still retains its raw (lazy)
     /// representation. Returns `None` if the value was constructed from a
     /// parsed Rust value or converted in-place to a parsed representation
-    /// (for example via mutable access such as [`as_object_mut`](crate::JsonValueMutTrait::as_object_mut)).
+    /// (for example via mutable access such as
+    /// [`as_object_mut`](crate::JsonValueMutTrait::as_object_mut)).
     ///
     /// Note that read-only accessors (such as [`get`](crate::JsonValueTrait::get) or
     /// [`as_array`](crate::JsonContainerTrait::as_array)) cache the parsed result

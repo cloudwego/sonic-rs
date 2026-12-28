@@ -63,10 +63,10 @@ impl SharedArena {
     }
 
     /// Reclaim or rotate the arena before starting a new top-level `Value` parse:
-    /// - If no previously parsed `Value` still references this `Shared`, reset the `Bump`
-    ///   in place (O(1), keeps its warm chunk with bounded memory).
-    /// - Otherwise, if the shared `Bump` has grown past `MAX_SHARED_ARENA_BYTES`, rotate to a
-    ///   fresh `SharedArena` so old values do not pin unbounded memory across a long stream.
+    /// - If no previously parsed `Value` still references this `Shared`, reset the `Bump` in place
+    ///   (O(1), keeps its warm chunk with bounded memory).
+    /// - Otherwise, if the shared `Bump` has grown past `MAX_SHARED_ARENA_BYTES`, rotate to a fresh
+    ///   `SharedArena` so old values do not pin unbounded memory across a long stream.
     #[inline]
     pub(crate) fn prepare_for_next(&mut self) {
         if let Some(shared) = Arc::get_mut(&mut self.0) {

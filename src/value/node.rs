@@ -1459,7 +1459,8 @@ impl Value {
         };
         // SAFETY: `shared.json` is not resized, moved, or dropped while `parser` lives,
         // and its heap buffer is a distinct allocation from `Shared` / `Bump`.
-        // `shared` is uniquely owned here, so `DocumentVisitor` has exclusive write access to `alloc`.
+        // `shared` is uniquely owned here, so `DocumentVisitor` has exclusive write access to
+        // `alloc`.
         let (idx, root) = {
             let buf_slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, buf_len) };
             let slice = PaddedSliceRead::new(buf_slice, json);
@@ -1486,8 +1487,8 @@ impl Value {
         parser: &mut Parser<R>,
     ) -> Result<()> {
         let remain_len = parser.read.remain();
-        // SAFETY: `&mut SharedArena` guarantees unique, non-reentrant write access to `Shared.alloc`
-        // for the lifetime of `vis`, without ever forming `&mut Shared`.
+        // SAFETY: `&mut SharedArena` guarantees unique, non-reentrant write access to
+        // `Shared.alloc` for the lifetime of `vis`, without ever forming `&mut Shared`.
         let mut vis = unsafe { DocumentVisitor::new(remain_len, arena.as_shared()) };
         parser.parse_dom(&mut vis, Some(strbuf))?;
         let root = vis.root;
