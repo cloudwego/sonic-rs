@@ -232,7 +232,7 @@ where
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    parser.get_many(tree, false)
+    parser.get_many(tree, false, false)
 }
 
 /// Gets a field from a `path`. And return it as a [`Result<LazyValue>`][crate::LazyValue].
@@ -404,14 +404,38 @@ where
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
     let (sub, status) = parser.get_from_with_iter(path, true)?;
-    let lv = LazyValue::new(json.from_subset(sub), status.into());
-
-    // validate the utf-8 if slice
+    // validate only the consumed prefix (O(consumed), not O(total input)) before `from_subset`
     let index = parser.read.index();
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;
     }
+    let lv = LazyValue::new(json.from_subset(sub), status.into());
     Ok(lv)
+}
+
+/// Like [`get`], using caller-provided scratch storage for escaped keys.
+///
+/// The scratch buffer is cleared before lookup and can retain its capacity
+/// across calls. An empty buffer needs no allocation for unescaped keys.
+/// The returned value borrows the input, independently of the scratch buffer.
+pub fn get_with_scratch<'de, Input, Path: IntoIterator>(
+    json: Input,
+    path: Path,
+    scratch: &mut Vec<u8>,
+) -> Result<LazyValue<'de>>
+where
+    Input: JsonInput<'de>,
+    Path::Item: Index,
+{
+    let slice = json.to_u8_slice();
+    let reader = Read::new(slice, false);
+    let mut parser = Parser::new(reader);
+    let (sub, status) = parser.get_from_with_scratch(path, true, scratch)?;
+    let index = parser.read.index();
+    if json.need_utf8_valid() {
+        from_utf8(&slice[..index])?;
+    }
+    Ok(LazyValue::new(json.from_subset(sub), status.into()))
 }
 
 /// get_many returns multiple fields from the [`PointerTree`].
@@ -457,14 +481,69 @@ where
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    let nodes = parser.get_many(tree, true)?;
+    let nodes = parser.get_many(tree, true, json.need_utf8_valid())?;
 
-    // validate the utf-8 if slice
+    // validate only the consumed prefix (O(consumed), not O(total input))
     let index = parser.read.index();
     if json.need_utf8_valid() {
         from_utf8(&slice[..index])?;
     }
     Ok(nodes)
+}
+
+/// Extract multiple fields like [`get_many`] into caller-provided storage.
+///
+/// The output slice must contain exactly [`PointerTree::size`] entries.
+/// Its entries are reset before lookup and missing keys remain `None`.
+/// All entries are cleared if an error occurs. The scratch buffer retains its
+/// capacity across calls and is used only to decode escaped keys. The output
+/// values borrow the original input and do not borrow the scratch buffer.
+///
+/// # Examples
+///
+/// ```
+/// use sonic_rs::{get_many_into, LazyValue, PointerTree};
+///
+/// let mut tree = PointerTree::new();
+/// tree.add_path(["value"]);
+/// tree.add_path(["status"]);
+/// let mut scratch = Vec::new();
+/// let mut values: [Option<LazyValue<'_>>; 2] = [None, None];
+/// get_many_into(
+///     r#"{"value":7,"status":200}"#,
+///     &tree,
+///     &mut values,
+///     &mut scratch,
+/// )
+/// .unwrap();
+/// assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "7");
+/// assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "200");
+/// ```
+pub fn get_many_into<'de, Input>(
+    json: Input,
+    tree: &PointerTree,
+    out: &mut [Option<LazyValue<'de>>],
+    scratch: &mut Vec<u8>,
+) -> Result<()>
+where
+    Input: JsonInput<'de>,
+{
+    let slice = json.to_u8_slice();
+    let reader = Read::new(slice, false);
+    let mut parser = Parser::new(reader);
+    let result = parser
+        .get_many_into(tree, out, scratch, json.need_utf8_valid())
+        .and_then(|()| {
+            let index = parser.read.index();
+            if json.need_utf8_valid() {
+                from_utf8(&slice[..index])?;
+            }
+            Ok(())
+        });
+    if result.is_err() {
+        out.fill_with(|| None);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -703,5 +782,313 @@ mod test {
             assert_eq!(many[6].as_ref().unwrap().as_raw_str(), "{\n                \"b\": [0, 1, true],\n                \"a\": {\n                    \"a_b\":{\n                        \"a_b_c\":\"hello, world!\"\n                    },\n                    \"a_a\": [0, 1, 2]\n                }\n            }");
             assert!(many[7].is_none())
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn ignored_nested_arrays(depth: usize) -> String {
+        format!(
+            r#"{{"ignored":{}0{},"wanted":1}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    }
+
+    // Verify bounded stack usage: 2 MiB in release builds (unoptimized debug frames are much
+    // larger).
+    #[cfg(not(target_family = "wasm"))]
+    fn with_bounded_stack(f: impl FnOnce() + Send + 'static) {
+        let stack_size = if cfg!(debug_assertions) {
+            16 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
+        std::thread::Builder::new()
+            .stack_size(stack_size)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_get_many_recursion_limit() {
+        with_bounded_stack(|| {
+            // Pointer-tree traversal still recurses, even though skipping does not.
+            for depth in [1, 2, 32, 254, 255, 1000] {
+                for keys in [false, true] {
+                    let mut tree = PointerTree::new();
+                    let json = if keys {
+                        tree.add_path(vec!["a"; depth]);
+                        format!("{}0{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
+                    } else {
+                        tree.add_path(vec![0usize; depth]);
+                        format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+                    };
+                    for checked in [true, false] {
+                        let result = if checked {
+                            get_many(&json, &tree)
+                        } else {
+                            unsafe { get_many_unchecked(&json, &tree) }
+                        };
+                        if depth <= 254 {
+                            let many = result.unwrap();
+                            assert_eq!(many[0].as_ref().unwrap().as_raw_str(), "0");
+                        } else {
+                            let err = result.unwrap_err();
+                            assert!(matches!(
+                                err.error_code(),
+                                crate::error::ErrorCode::RecursionLimitExceeded
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_get_many_skips_deep_unselected_values() {
+        let mut tree = PointerTree::new();
+        tree.add_path(["wanted"]);
+        for depth in [253, 254, 10_000] {
+            let json = ignored_nested_arrays(depth);
+            let many = get_many(&json, &tree).unwrap();
+            assert_eq!(many[0].as_ref().unwrap().as_raw_str(), "1");
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_ignored_fields_keep_iterative_skipping() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Wanted {
+            wanted: u32,
+        }
+        for depth in [253, 254, 10_000] {
+            let value = crate::from_str::<Wanted>(&ignored_nested_arrays(depth)).unwrap();
+            assert_eq!(value.wanted, 1);
+        }
+    }
+
+    #[test]
+    fn test_get_with_scratch() {
+        let mut scratch = Vec::new();
+        let value = get_with_scratch(r#"{"key":1}"#, ["key"], &mut scratch).unwrap();
+        assert_eq!(value.as_raw_str(), "1");
+        assert_eq!(scratch.capacity(), 0);
+
+        let escaped = r#"{"\u006bey":2}"#;
+        let value = get_with_scratch(escaped, ["key"], &mut scratch).unwrap();
+        assert_eq!(value.as_raw_str(), "2");
+        let capacity = scratch.capacity();
+        assert!(capacity >= crate::parser::DEFAULT_KEY_BUF_CAPACITY);
+        assert_eq!(
+            get_with_scratch(escaped, ["key"], &mut scratch)
+                .unwrap()
+                .as_raw_str(),
+            "2"
+        );
+        assert_eq!(scratch.capacity(), capacity);
+        assert!(get_with_scratch(b"{\"key\":\"\xff\"}".as_slice(), ["key"], &mut scratch).is_err());
+    }
+
+    #[test]
+    fn test_get_many_into() {
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer!["child", 0, "value"].iter());
+        tree.add_path(["key"]);
+        tree.add_path(["missing"]);
+        let mut scratch = Vec::new();
+        let mut out = [None, None, None];
+
+        let json = r#"{"child":[{"value":7}],"\u006bey":200}"#;
+        get_many_into(json, &tree, &mut out, &mut scratch).unwrap();
+        let expected = get_many(json, &tree).unwrap();
+        for (actual, expected) in out.iter().zip(expected.iter()) {
+            assert_eq!(
+                actual.as_ref().map(LazyValue::as_raw_str),
+                expected.as_ref().map(LazyValue::as_raw_str)
+            );
+        }
+        let capacity = scratch.capacity();
+        assert!(capacity >= crate::parser::DEFAULT_KEY_BUF_CAPACITY);
+        get_many_into(json, &tree, &mut out, &mut scratch).unwrap();
+        assert_eq!(scratch.capacity(), capacity);
+
+        get_many_into(r#"{"child":[{"value":8}]}"#, &tree, &mut out, &mut scratch).unwrap();
+        assert_eq!(out[0].as_ref().unwrap().as_raw_str(), "8");
+        assert!(out[1].is_none());
+        assert!(out[2].is_none());
+
+        assert!(get_many_into(r#"{"child":false}"#, &tree, &mut out, &mut scratch).is_err());
+        assert!(out.iter().all(Option::is_none));
+        assert!(get_many_into(json, &tree, &mut out[..2], &mut scratch).is_err());
+
+        let mut fresh_scratch = Vec::new();
+        get_many_into(
+            r#"{"child":[{"value":9}],"key":201}"#,
+            &tree,
+            &mut out,
+            &mut fresh_scratch,
+        )
+        .unwrap();
+        assert_eq!(fresh_scratch.capacity(), 0);
+        assert_eq!(out[0].as_ref().unwrap().as_raw_str(), "9");
+        assert_eq!(out[1].as_ref().unwrap().as_raw_str(), "201");
+        assert!(get_many_into(
+            b"{\"child\":[{\"value\":7}],\"key\":\"\xff\"}".as_slice(),
+            &tree,
+            &mut out,
+            &mut scratch
+        )
+        .is_err());
+        assert!(out.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn test_get_many_duplicate_key_and_parent_container_completeness() {
+        let mut tree = PointerTree::new();
+        tree.add_path(["value"]);
+        tree.add_path(["value"]);
+        tree.add_path(["status"]);
+        let json = r#"{"value":1,"value":2,"status":200}"#;
+
+        let many = get_many(json, &tree).unwrap();
+        let unchecked = unsafe { get_many_unchecked(json, &tree).unwrap() };
+        let mut out = [None, None, None];
+        get_many_into(json, &tree, &mut out, &mut Vec::new()).unwrap();
+        for values in [&many[..], &unchecked[..], &out[..]] {
+            assert_eq!(
+                values[0].as_ref().unwrap().as_raw_str(),
+                values[1].as_ref().unwrap().as_raw_str()
+            );
+            assert_eq!(values[2].as_ref().unwrap().as_raw_str(), "200");
+        }
+
+        // Duplicate parent key where the second occurrence satisfies the last remaining child slot:
+        // must finish reading the parent container before slicing it (never return truncated JSON).
+        let mut ptree = PointerTree::new();
+        ptree.add_path(["a"]);
+        ptree.add_path(["a", "b"]);
+        ptree.add_path(["a", "d"]);
+        let pjson = r#"{"a":{"b":1,"x":2},"a":{"d":3,"y":4}}"#;
+        let res = get_many(pjson, &ptree).unwrap();
+        assert_eq!(res[0].as_ref().unwrap().as_raw_str(), r#"{"d":3,"y":4}"#);
+        assert_eq!(res[1].as_ref().unwrap().as_raw_str(), "1");
+        assert_eq!(res[2].as_ref().unwrap().as_raw_str(), "3");
+
+        // 1. Deeply nested ancestor requiring full container through an intermediate node without
+        //    its own output slot.
+        let mut deep_tree = PointerTree::new();
+        deep_tree.add_path(["a"]);
+        deep_tree.add_path(["a", "b", "c"]);
+        let deep_json = r#"{"a":{"x":1},"a":{"b":{"c":2,"extra":3},"tail":4}}"#;
+        let deep_checked = get_many(deep_json, &deep_tree).unwrap();
+        let deep_unchecked = unsafe { get_many_unchecked(deep_json, &deep_tree).unwrap() };
+        let mut deep_into = [None, None];
+        get_many_into(deep_json, &deep_tree, &mut deep_into, &mut Vec::new()).unwrap();
+        for values in [&deep_checked[..], &deep_unchecked[..], &deep_into[..]] {
+            assert_eq!(
+                values[0].as_ref().unwrap().as_raw_str(),
+                r#"{"b":{"c":2,"extra":3},"tail":4}"#
+            );
+            assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "2");
+        }
+
+        // 2. Trailing matched key after remain reaches zero inside a required parent container.
+        let mut trail_tree = PointerTree::new();
+        trail_tree.add_path(["a"]);
+        trail_tree.add_path(["a", "b"]);
+        trail_tree.add_path(["a", "d"]);
+        let trail_json = r#"{"a":{"b":1},"a":{"d":2,"b":3}}"#;
+        let trail_checked = get_many(trail_json, &trail_tree).unwrap();
+        let trail_unchecked = unsafe { get_many_unchecked(trail_json, &trail_tree).unwrap() };
+        let mut trail_into = [None, None, None];
+        get_many_into(trail_json, &trail_tree, &mut trail_into, &mut Vec::new()).unwrap();
+        for values in [&trail_checked[..], &trail_unchecked[..], &trail_into[..]] {
+            assert_eq!(values[0].as_ref().unwrap().as_raw_str(), r#"{"d":2,"b":3}"#);
+            assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "1");
+            assert_eq!(values[2].as_ref().unwrap().as_raw_str(), "2");
+        }
+
+        // 3. Duplicate key holding arrays where second array completes the last remaining slot
+        //    early: must not falsely report GetIndexOutOfArray.
+        let mut arr_tree = PointerTree::new();
+        arr_tree.add_path(pointer!["a", 0, "x"].iter());
+        arr_tree.add_path(pointer!["a", 1].iter());
+        let arr_json = r#"{"a":[{"y":0},1],"a":[{"x":2},3]}"#;
+        let arr_checked = get_many(arr_json, &arr_tree).unwrap();
+        let arr_unchecked = unsafe { get_many_unchecked(arr_json, &arr_tree).unwrap() };
+        let mut arr_into = [None, None];
+        get_many_into(arr_json, &arr_tree, &mut arr_into, &mut Vec::new()).unwrap();
+        for values in [&arr_checked[..], &arr_unchecked[..], &arr_into[..]] {
+            assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "2");
+            assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "1");
+        }
+
+        // 4. Requested array parent with intermediate object and trailing array elements.
+        let mut mix_tree = PointerTree::new();
+        mix_tree.add_path(["a"]);
+        mix_tree.add_path(pointer!["a", 0, "x"].iter());
+        let mix_json = r#"{"a":[{"y":0},1],"a":[{"x":2,"z":3},4,5]}"#;
+        let mix_checked = get_many(mix_json, &mix_tree).unwrap();
+        let mix_unchecked = unsafe { get_many_unchecked(mix_json, &mix_tree).unwrap() };
+        let mut mix_into = [None, None];
+        get_many_into(mix_json, &mix_tree, &mut mix_into, &mut Vec::new()).unwrap();
+        for values in [&mix_checked[..], &mix_unchecked[..], &mix_into[..]] {
+            assert_eq!(
+                values[0].as_ref().unwrap().as_raw_str(),
+                r#"[{"x":2,"z":3},4,5]"#
+            );
+            assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "2");
+        }
+
+        // 5. Shorter duplicate array when the missing index was already resolved by an earlier
+        //    occurrence and an unrelated path remains unresolved.
+        let mut short_dup_tree = PointerTree::new();
+        short_dup_tree.add_path(pointer!["a", 0, "x"].iter());
+        short_dup_tree.add_path(pointer!["a", 1].iter());
+        short_dup_tree.add_path(["status"]);
+        let short_dup_json = r#"{"a":[{"y":0},1],"a":[{"x":2}],"status":200}"#;
+        let short_checked = get_many(short_dup_json, &short_dup_tree).unwrap();
+        let short_unchecked =
+            unsafe { get_many_unchecked(short_dup_json, &short_dup_tree).unwrap() };
+        let mut short_into = [None, None, None];
+        get_many_into(
+            short_dup_json,
+            &short_dup_tree,
+            &mut short_into,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        for values in [&short_checked[..], &short_unchecked[..], &short_into[..]] {
+            assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "2");
+            assert_eq!(values[1].as_ref().unwrap().as_raw_str(), "1");
+            assert_eq!(values[2].as_ref().unwrap().as_raw_str(), "200");
+        }
+        // Genuine out-of-bounds array still returns GetIndexOutOfArray across all three APIs.
+        let oob_json = r#"{"a":[{"x":2}],"status":200}"#;
+        assert!(matches!(
+            get_many(oob_json, &short_dup_tree)
+                .unwrap_err()
+                .error_code(),
+            crate::error::ErrorCode::GetIndexOutOfArray
+        ));
+        assert!(matches!(
+            unsafe { get_many_unchecked(oob_json, &short_dup_tree) }
+                .unwrap_err()
+                .error_code(),
+            crate::error::ErrorCode::GetIndexOutOfArray
+        ));
+        let mut oob_into = [None, None, None];
+        assert!(matches!(
+            get_many_into(oob_json, &short_dup_tree, &mut oob_into, &mut Vec::new())
+                .unwrap_err()
+                .error_code(),
+            crate::error::ErrorCode::GetIndexOutOfArray
+        ));
+        assert!(oob_into.iter().all(Option::is_none));
     }
 }

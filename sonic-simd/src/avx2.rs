@@ -1,7 +1,8 @@
-use core::{
-    arch::x86_64::*,
-    ops::{BitAnd, BitOr, BitOrAssign},
-};
+#[cfg(target_arch = "x86")]
+use core::arch::x86::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use super::{Mask, Simd};
 
@@ -133,7 +134,11 @@ impl Simd for Simd256u {
     }
 
     #[inline(always)]
-    fn gt(&self, _rhs: &Self) -> Self::Mask {
-        todo!()
+    fn gt(&self, rhs: &Self) -> Self::Mask {
+        unsafe {
+            let max = _mm256_max_epu8(self.0, rhs.0);
+            let le = _mm256_cmpeq_epi8(max, rhs.0);
+            Mask256(_mm256_xor_si256(le, _mm256_set1_epi8(-1)))
+        }
     }
 }

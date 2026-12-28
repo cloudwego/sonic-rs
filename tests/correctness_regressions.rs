@@ -70,10 +70,13 @@ fn number_from_parser_number_and_rawnumber_invariants() {
     assert_eq!(z, Number::from(0u64));
     assert_eq!(z, Number::from(0i64));
     assert!(z.is_u64());
-    assert!(std::panic::catch_unwind(|| {
-        let _ = Number::from(sonic_number::ParserNumber::Float(f64::NAN));
-    })
-    .is_err());
+    for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(Number::from_f64(f).is_none());
+        assert!(std::panic::catch_unwind(|| {
+            let _ = Number::from(sonic_number::ParserNumber::Float(f));
+        })
+        .is_err());
+    }
 
     let rn: RawNumber = from_str("123").unwrap();
     assert!(!rn.is_f64());
@@ -177,6 +180,12 @@ fn get_get_many_and_get_by_schema_correctness() {
     tree.add_path(["a"]);
     tree.add_path([0]);
     assert!(get_many("123", &tree).is_err());
+    let object = get_many(r#"{"a":42}"#, &tree).unwrap();
+    assert_eq!(object[0].as_ref().unwrap().as_raw_str(), "42");
+    assert!(object[1].is_none());
+    let array = get_many("[7]", &tree).unwrap();
+    assert!(array[0].is_none());
+    assert_eq!(array[1].as_ref().unwrap().as_raw_str(), "7");
 
     // Duplicate keys + parent/child path in get_many preserves complete parent JSON
     let mut tree2 = PointerTree::new();

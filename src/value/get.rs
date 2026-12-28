@@ -50,10 +50,9 @@ pub fn get_by_schema<'de, Input: JsonInput<'de>>(json: Input, mut schema: Value)
     let slice = json.to_u8_slice();
     let reader = Read::new(slice, false);
     let mut parser = Parser::new(reader);
-    parser.get_by_schema(&mut schema)?;
-    parser.parse_trailing()?;
+    parser.get_by_schema_with_utf8(&mut schema, json.need_utf8_valid())?;
 
-    // validate full UTF-8 if slice
+    parser.parse_trailing()?;
     if json.need_utf8_valid() {
         from_utf8(slice)?;
     }

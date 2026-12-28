@@ -95,7 +95,7 @@ impl<'de> ObjectJsonIter<'de> {
         };
 
         Self {
-            parser: Parser::new(Read::new_in(input.to_json_slice(), validate_utf8)),
+            parser: Parser::new(Read::from_with_utf8(input, validate_utf8)),
             strbuf: Vec::with_capacity(DEFAULT_KEY_BUF_CAPACITY),
             first: true,
             ending: false,
@@ -122,6 +122,11 @@ impl<'de> ObjectJsonIter<'de> {
         {
             Ok(ret) => {
                 if let Some(Pair { key, val, status }) = ret {
+                    let key = if self.parser.read.is_owned_faststr() {
+                        Cow::Owned(key.into_owned())
+                    } else {
+                        key
+                    };
                     let val = self.parser.read.slice_ref(val);
                     Some(Ok(LazyValue::new(val, status.into())).map(|v| (key, v)))
                 } else {
@@ -156,7 +161,7 @@ impl<'de> ArrayJsonIter<'de> {
         };
 
         Self {
-            parser: Parser::new(Read::new_in(input.to_json_slice(), validate_utf8)),
+            parser: Parser::new(Read::from_with_utf8(input, validate_utf8)),
             first: true,
             ending: false,
             skip_strict,
