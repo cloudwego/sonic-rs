@@ -398,53 +398,8 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
     where
         V: de::Visitor<'de>,
     {
-        let mut val = Value::new();
-        if self.parser.read.index() == 0 {
-            // will parse the JSON inplace
-            let cfg = self.parser.cfg;
-            let json = self.parser.read.as_u8_slice();
-
-            // get n to check trailing characters in later
-            if cfg.utf8_lossy && self.parser.read.next_invalid_utf8() != usize::MAX {
-                // repr the invalid utf8, not need to care about the invalid UTF8 char in non-string
-                // parts, it will cause errors when parsing.
-                let lossy = String::from_utf8_lossy(json);
-                let n = val.parse_with_padding(lossy.as_bytes(), cfg)?;
-                // Map byte offset `n` in `lossy` (where each invalid UTF-8 chunk expanded to
-                // the 3-byte U+FFFD) back to the exact byte offset in `json`.
-                let consumed = map_lossy_offset(json, n, lossy.len());
-                self.parser.read.eat(consumed);
-                // the invalid UTF-8 inside the value has been replaced: look for it only in the
-                // part that is still to be read (if any; past the end is reported as EOF)
-                if consumed <= json.len() {
-                    self.parser.read.check_invalid_utf8();
-                }
-            } else {
-                let invalid_pos = self.parser.read.next_invalid_utf8();
-                if invalid_pos != usize::MAX {
-                    // Only feed the valid UTF-8 prefix into `parse_with_padding` so
-                    // `from_utf8_unchecked` inside string parsing NEVER observes invalid
-                    // UTF-8 bytes before returning an error.
-                    let valid_prefix = &json[..invalid_pos.min(json.len())];
-                    match val.parse_with_padding(valid_prefix, cfg) {
-                        Ok(n) => {
-                            if n > valid_prefix.len() {
-                                self.parser.read.check_utf8_final()?;
-                            }
-                            self.parser.read.eat(n);
-                        }
-                        Err(err) => {
-                            if err.is_eof() || err.offset() >= valid_prefix.len() {
-                                self.parser.read.check_utf8_final()?;
-                            }
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    let n = val.parse_with_padding(json, cfg)?;
-                    self.parser.read.eat(n);
-                }
-            }
+        let val = if self.parser.read.index() == 0 {
+            self.parser.read_root_value()?
         } else {
             // Reuse a single `SharedArena` across nested/streamed `Value`s without ever forming
             // `&mut Shared` while `Arc<Shared>` is shared (`strong_count > 1`). Reset in place
@@ -453,7 +408,9 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
             arena.prepare_for_next();
             // deserialize some json parts into `Value`, not use padding buffer, avoid the memory
             // copy
-            val.parse_without_padding(arena, &mut self.scratch, &mut self.parser)?
+            let mut val = Value::new();
+            val.parse_without_padding(arena, &mut self.scratch, &mut self.parser)?;
+            val
         };
 
         hand_off::hand_off(val, visitor)
@@ -492,31 +449,6 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
         let _guard = crate::serde::rawnumber::TrustedNumberGuard::enter(raw);
         visitor.visit_borrowed_str(raw)
     }
-}
-
-fn map_lossy_offset(json: &[u8], lossy_offset: usize, lossy_len: usize) -> usize {
-    if lossy_offset >= lossy_len {
-        return json.len() + (lossy_offset - lossy_len);
-    }
-    let mut l_pos = 0usize;
-    let mut j_pos = 0usize;
-    for chunk in json.utf8_chunks() {
-        let vlen = chunk.valid().len();
-        if lossy_offset <= l_pos + vlen {
-            return j_pos + (lossy_offset - l_pos);
-        }
-        l_pos += vlen;
-        j_pos += vlen;
-        let ilen = chunk.invalid().len();
-        if ilen > 0 {
-            if lossy_offset <= l_pos + 3 {
-                return j_pos;
-            }
-            l_pos += 3;
-            j_pos += ilen;
-        }
-    }
-    json.len()
 }
 
 impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> {
