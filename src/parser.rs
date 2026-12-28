@@ -1251,26 +1251,35 @@ where
         loop {
             match self.read.peek() {
                 Some(b'u') => {
-                    // Validate the four digits before checking for another escape.
-                    match self.read.peek_n(5) {
-                        Some([_, hex @ ..]) if hex.iter().all(u8::is_ascii_hexdigit) => {
-                            self.read.eat(5)
-                        }
-                        Some(_) => return perr!(self, InvalidEscape),
-                        None => return perr!(self, EofWhileParsing),
+                    if self.read.remain() < 6 {
+                        return perr!(self, EofWhileParsing);
                     }
+                    let Some([_, a, b, c, d, next]) = self.read.peek_n(6) else {
+                        return perr!(self, EofWhileParsing);
+                    };
+                    // Check syntax only. Raw skipping does not require paired surrogates.
+                    // SAFETY: the lookup receives exactly four initialized bytes.
+                    if unsafe { hex_to_u32_nocheck(&[*a, *b, *c, *d]) } > u16::MAX as u32 {
+                        return perr!(self, InvalidEscape);
+                    }
+                    // Avoid rescanning adjacent escapes with the SIMD string loop.
+                    if *next == b'\\' {
+                        self.read.eat(6);
+                        continue;
+                    }
+                    self.read.eat(5);
                 }
                 Some(c) => {
                     self.read.eat(1);
                     if ESCAPED_TAB[c as usize] == 0 {
                         return perr!(self, InvalidEscape);
                     }
+                    if self.read.peek() == Some(b'\\') {
+                        self.read.eat(1);
+                        continue;
+                    }
                 }
                 None => return perr!(self, EofWhileParsing),
-            }
-            if self.read.peek() == Some(b'\\') {
-                self.read.eat(1);
-                continue;
             }
             return Ok(());
         }
