@@ -6,11 +6,11 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use super::{Mask, Simd};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd256u(__m256i);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd256i(__m256i);
 
@@ -51,7 +51,7 @@ impl Simd for Simd256i {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Mask256(__m256i);
 

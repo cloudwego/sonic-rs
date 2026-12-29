@@ -127,11 +127,25 @@ impl<'de> Visitor<'de> for ValueVisitor {
         ValueBuilder.visit_i64(v)
     }
 
+    fn visit_i128<E>(self, v: i128) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_i128(v)
+    }
+
     fn visit_u64<E>(self, v: u64) -> StdResult<Value, E>
     where
         E: de::Error,
     {
         ValueBuilder.visit_u64(v)
+    }
+
+    fn visit_u128<E>(self, v: u128) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        ValueBuilder.visit_u128(v)
     }
 
     fn visit_f64<E>(self, v: f64) -> StdResult<Value, E>
@@ -214,8 +228,46 @@ impl<'de> Visitor<'de> for ValueBuilder {
         Ok(Value::new_i64(v))
     }
 
+    fn visit_i128<E>(self, v: i128) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        if let Ok(v) = u64::try_from(v) {
+            Ok(Value::new_u64(v))
+        } else if let Ok(v) = i64::try_from(v) {
+            Ok(Value::new_i64(v))
+        } else {
+            #[cfg(feature = "arbitrary_precision")]
+            {
+                Ok(Value::new_rawnum(&v.to_string()))
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                Err(E::custom("i128 value out of range"))
+            }
+        }
+    }
+
     fn visit_u64<E>(self, v: u64) -> StdResult<Value, E> {
         Ok(Value::new_u64(v))
+    }
+
+    fn visit_u128<E>(self, v: u128) -> StdResult<Value, E>
+    where
+        E: de::Error,
+    {
+        if let Ok(v) = u64::try_from(v) {
+            Ok(Value::new_u64(v))
+        } else {
+            #[cfg(feature = "arbitrary_precision")]
+            {
+                Ok(Value::new_rawnum(&v.to_string()))
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                Err(E::custom("u128 value out of range"))
+            }
+        }
     }
 
     /// A non-finite float has no JSON form and becomes `null`, as in `serde_json::Value`.
@@ -508,6 +560,11 @@ macro_rules! deserialize_number {
         {
             match self.as_ref() {
                 ValueRef::Number(n) => n.deserialize_any(visitor),
+                ValueRef::RawNumber(raw) => Err(Error::syntax(
+                    ErrorCode::NumberOutOfRange,
+                    raw.as_bytes(),
+                    0,
+                )),
                 _ => Err(self.invalid_type(&visitor)),
             }
         }
@@ -540,6 +597,7 @@ impl<'a> ValueRef<'a> {
                 N::NegInt(i) => Unexpected::Signed(i),
                 N::Float(f) => Unexpected::Float(f),
             },
+            ValueRef::RawNumber(_) => Unexpected::Other("number"),
             ValueRef::String(s) => Unexpected::Str(s),
             ValueRef::Array(_) => Unexpected::Seq,
             ValueRef::Object(_) => Unexpected::Map,
@@ -665,6 +723,11 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
             ValueRef::Null => visitor.visit_unit(),
             ValueRef::Bool(v) => visitor.visit_bool(v),
             ValueRef::Number(n) => n.deserialize_any(visitor),
+            ValueRef::RawNumber(raw) => Err(Error::syntax(
+                ErrorCode::FloatMustBeFinite,
+                raw.as_bytes(),
+                0,
+            )),
             ValueRef::String(v) => visitor.visit_borrowed_str(v),
             ValueRef::Array(v) => visit_array_ref(v, visitor),
             ValueRef::Object(v) => visit_object_ref(v, visitor),

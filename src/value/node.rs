@@ -454,6 +454,9 @@ pub enum ValueRef<'a> {
     Null,
     Bool(bool),
     Number(Number),
+    /// A JSON number preserved as raw text (e.g., under `arbitrary_precision` when it cannot be
+    /// represented as a finite `Number`).
+    RawNumber(&'a str),
     String(&'a str),
     Array(&'a Array),
     Object(&'a Object),
@@ -1004,7 +1007,7 @@ impl Value {
             | ValueRefInner::EmptyObject
             | ValueRefInner::ObjectOwned(_) => ValueRef::Object(self.as_object().unwrap()),
             ValueRefInner::RawNum(raw) => {
-                crate::from_str(raw).map_or(ValueRef::Null, ValueRef::Number)
+                crate::from_str(raw).map_or(ValueRef::RawNumber(raw), ValueRef::Number)
             }
         }
     }
