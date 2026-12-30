@@ -110,9 +110,7 @@ fn foreign_i128_u128_deserializers_into_value() {
 
 #[cfg(feature = "arbitrary_precision")]
 mod arbitrary_precision_tests {
-    use sonic_rs::{
-        from_value, json, parse_value, to_string, to_value, JsonValueTrait, Value, ValueRef,
-    };
+    use sonic_rs::{from_value, json, parse_value, to_string, to_value, JsonValueTrait, Value};
 
     #[test]
     fn distinct_large_integers_and_decimals_are_not_equal() {
@@ -208,10 +206,89 @@ mod arbitrary_precision_tests {
 
         assert!(v.is_number());
         assert!(!v.is_null());
-        assert!(matches!(v.as_ref(), ValueRef::RawNumber("1e400")));
+        assert_eq!(v.as_raw_number().unwrap().as_str(), "1e400");
         assert!(from_value::<()>(&v).is_err());
         assert!(from_value::<f64>(&v).is_err());
         assert!(from_value::<i64>(&v).is_err());
         assert!(from_value::<u64>(&v).is_err());
     }
+}
+
+#[test]
+fn parser_parse_str_rejects_non_utf8_char_boundary() {
+    use sonic_rs::{parser::Parser, reader::Reader, Read};
+
+    // Valid UTF-8 overall ("é\""), but advance 1 byte into the middle of 'é' (0xC3, 0xA9).
+    let input = "é\"";
+    let mut reader = Read::from(input);
+    assert_eq!(reader.next(), Some(0xC3));
+    let mut parser = Parser::new(reader);
+    let mut buf = Vec::new();
+    // Strict mode must reject the invalid UTF-8 range (0xA9) rather than constructing invalid &str.
+    assert!(parser.parse_str(&mut buf).is_err());
+
+    // Also test escaped path starting mid-codepoint.
+    let escaped_input = "é\\n\"";
+    let mut reader2 = Read::from(escaped_input);
+    assert_eq!(reader2.next(), Some(0xC3));
+    let mut parser2 = Parser::new(reader2);
+    let mut buf2 = Vec::new();
+    assert!(parser2.parse_str(&mut buf2).is_err());
+}
+
+#[test]
+fn lazy_ref_cast_clone_and_mut_compat() {
+    use ref_cast::RefCast;
+    use sonic_rs::{LazyArray, LazyObject, OwnedLazyValue};
+
+    // Cloning a RefCast view over a non-container OwnedLazyValue must not panic (matches 0.5.12).
+    let null_val = OwnedLazyValue::default();
+    let _cloned_arr = LazyArray::ref_cast(&null_val).clone();
+    let _cloned_obj = LazyObject::ref_cast(&null_val).clone();
+
+    // Direct ref_cast_mut on a Raw container materializes cleanly on mutation.
+    let mut raw_arr = parse_owned_lazy_value("[1, 2]").unwrap();
+    LazyArray::ref_cast_mut(&mut raw_arr).clear();
+    assert!(raw_arr.as_array().unwrap().is_empty());
+
+    let mut raw_obj = parse_owned_lazy_value(r#"{"a": 1}"#).unwrap();
+    LazyObject::ref_cast_mut(&mut raw_obj)
+        .append_pair(FastStr::new("b"), parse_owned_lazy_value("2").unwrap());
+    assert_eq!(raw_obj.as_object().unwrap().len(), 2);
+}
+
+#[test]
+fn json_and_object_macros_accept_boxed_and_temporary_keys() {
+    let key = Box::new(String::from("boxed"));
+    let v = sonic_rs::json!({ key: 1, String::from("tmp"): 2 });
+    assert_eq!(v["boxed"], 1);
+    assert_eq!(v["tmp"], 2);
+
+    let key2 = Box::new(String::from("k"));
+    let obj = sonic_rs::object! { key2: 3, String::from("t"): 4 };
+    assert_eq!(obj["k"], 3);
+    assert_eq!(obj["t"], 4);
+}
+
+#[test]
+fn value_ref_six_variants_exhaustive_and_deprecated_parse_number_unchecked() {
+    use sonic_rs::{parser::Parser, reader::Reader, JsonNumberTrait, Read, ValueRef};
+
+    let v = sonic_rs::json!(null);
+    let tag = match v.as_ref() {
+        ValueRef::Null => 0,
+        ValueRef::Bool(_) => 1,
+        ValueRef::Number(_) => 2,
+        ValueRef::String(_) => 3,
+        ValueRef::Array(_) => 4,
+        ValueRef::Object(_) => 5,
+    };
+    assert_eq!(tag, 0);
+
+    let mut reader = Read::from(&b"42"[..]);
+    let first = reader.next().unwrap();
+    let mut parser = Parser::new(reader);
+    #[allow(deprecated)]
+    let parsed = parser.parse_number_unchecked(first).unwrap();
+    assert_eq!(sonic_rs::Number::from(parsed).as_u64(), Some(42));
 }

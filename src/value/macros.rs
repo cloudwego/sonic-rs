@@ -225,7 +225,7 @@ macro_rules! json_internal {
 
     // Insert the current entry followed by trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr) , $($rest:tt)*) => {
-        let _ = $object.insert(::core::convert::AsRef::<str>::as_ref(&($($key)+)), $value);
+        let _ = $object.insert(($($key)+).as_ref(), $value);
         json_internal!(@object $object () ($($rest)*) ($($rest)*));
     };
 
@@ -236,7 +236,7 @@ macro_rules! json_internal {
 
     // Insert the last entry without trailing comma.
     (@object $object:ident [$($key:tt)+] ($value:expr)) => {
-        let _ = $object.insert(::core::convert::AsRef::<str>::as_ref(&($($key)+)), $value);
+        let _ = $object.insert(($($key)+).as_ref(), $value);
     };
 
     // Next value is `null`.

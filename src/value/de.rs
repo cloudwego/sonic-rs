@@ -8,7 +8,7 @@ use ::serde::{
     forward_to_deserialize_any,
 };
 
-use super::node::ValueRef;
+use super::node::{ValueRef, ValueRefInner};
 use crate::{
     error::{Error, ErrorCode},
     reader::Reader,
@@ -558,13 +558,18 @@ macro_rules! deserialize_number {
         where
             V: Visitor<'de>,
         {
+            if let ValueRefInner::RawNum(raw) = self.as_ref2() {
+                return match crate::from_str::<crate::Number>(raw) {
+                    Ok(n) => n.deserialize_any(visitor),
+                    Err(_) => Err(Error::syntax(
+                        ErrorCode::NumberOutOfRange,
+                        raw.as_bytes(),
+                        0,
+                    )),
+                };
+            }
             match self.as_ref() {
                 ValueRef::Number(n) => n.deserialize_any(visitor),
-                ValueRef::RawNumber(raw) => Err(Error::syntax(
-                    ErrorCode::NumberOutOfRange,
-                    raw.as_bytes(),
-                    0,
-                )),
                 _ => Err(self.invalid_type(&visitor)),
             }
         }
@@ -582,6 +587,9 @@ impl Value {
 
     #[cold]
     fn unexpected(&self) -> Unexpected<'_> {
+        if matches!(self.as_ref2(), ValueRefInner::RawNum(_)) {
+            return Unexpected::Other("number");
+        }
         self.as_ref().unexpected()
     }
 }
@@ -597,7 +605,6 @@ impl<'a> ValueRef<'a> {
                 N::NegInt(i) => Unexpected::Signed(i),
                 N::Float(f) => Unexpected::Float(f),
             },
-            ValueRef::RawNumber(_) => Unexpected::Other("number"),
             ValueRef::String(s) => Unexpected::Str(s),
             ValueRef::Array(_) => Unexpected::Seq,
             ValueRef::Object(_) => Unexpected::Map,
@@ -723,11 +730,6 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
             ValueRef::Null => visitor.visit_unit(),
             ValueRef::Bool(v) => visitor.visit_bool(v),
             ValueRef::Number(n) => n.deserialize_any(visitor),
-            ValueRef::RawNumber(raw) => Err(Error::syntax(
-                ErrorCode::FloatMustBeFinite,
-                raw.as_bytes(),
-                0,
-            )),
             ValueRef::String(v) => visitor.visit_borrowed_str(v),
             ValueRef::Array(v) => visit_array_ref(v, visitor),
             ValueRef::Object(v) => visit_object_ref(v, visitor),
@@ -925,9 +927,10 @@ impl<'de> serde::Deserializer<'de> for &'de Value {
     where
         V: Visitor<'de>,
     {
-        match self.as_ref() {
-            ValueRef::Null => visitor.visit_unit(),
-            _ => Err(self.invalid_type(&visitor)),
+        if self.is_null() {
+            visitor.visit_unit()
+        } else {
+            Err(self.invalid_type(&visitor))
         }
     }
 

@@ -369,13 +369,6 @@ where
     }
 
     /// Parses a number after its first byte has been consumed.
-    /// The unchecked fast path is internal because ordinary readers lack padding.
-    ///
-    /// ```compile_fail,E0624
-    /// use sonic_rs::{parser::Parser, Read};
-    /// let mut parser = Parser::new(Read::from(&b"1"[..]));
-    /// let _ = parser.parse_number_unchecked(b'1');
-    /// ```
     #[inline(always)]
     pub fn parse_number(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
@@ -406,10 +399,20 @@ where
         ret.map_err(|err| self.error(err.into()))
     }
 
+    /// Deprecated compatibility wrapper around [`Self::parse_number`].
+    ///
+    /// Ordinary readers do not guarantee trailing SIMD padding, so this safely delegates to
+    /// [`Self::parse_number`].
+    #[deprecated(since = "0.5.13", note = "use `parse_number` instead")]
+    #[inline(always)]
+    pub fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
+        self.parse_number(first)
+    }
+
     /// Unchecked number parsing — requires padded buffer (PaddedSliceRead).
     /// Uses the full padded buffer (including padding) so unchecked access is safe.
     #[inline(always)]
-    fn parse_number_unchecked(&mut self, first: u8) -> Result<ParserNumber> {
+    fn parse_number_unchecked_padded(&mut self, first: u8) -> Result<ParserNumber> {
         let reader = &mut self.read;
         let neg = first == b'-';
         let mut now = reader.index() - (!neg as usize);
@@ -431,7 +434,7 @@ where
         V: JsonVisitor<'de>,
     {
         if let Some(strbuf) = strbuf {
-            let rs = self.parse_str(strbuf)?;
+            let rs = self.parse_str_with_capacity::<0>(strbuf)?;
             check_visit!(self, vis.visit_str(rs.as_ref()))
         } else {
             unsafe {
@@ -503,7 +506,7 @@ where
         } else {
             // When inplace=true, buffer has >=64 bytes padding — safe for unchecked.
             let num = if inplace {
-                self.parse_number_unchecked(first)?
+                self.parse_number_unchecked_padded(first)?
             } else {
                 self.parse_number(first)?
             };
@@ -734,7 +737,7 @@ where
             _ => return perr!(self, ExpectedObjectCommaOrEnd),
         }
 
-        let parsed = self.parse_str(strbuf)?;
+        let parsed = self.parse_str_with_capacity::<0>(strbuf)?;
         self.parse_object_clo()?;
         let (raw, status) = self.skip_one(check)?;
 
@@ -794,7 +797,7 @@ where
 
     #[inline(always)]
     fn parse_faststr(&mut self, strbuf: &mut Vec<u8>) -> Result<FastStr> {
-        match self.parse_str(strbuf)? {
+        match self.parse_str_with_capacity::<0>(strbuf)? {
             Reference::Borrowed(s) => {
                 return Ok(self.read.slice_ref(s.as_bytes()).as_faststr());
             }
@@ -809,7 +812,7 @@ where
                 let num: Number = self.parse_number(c)?.into();
                 Ok(OwnedLazyValue::from(num))
             }
-            Some(b'"') => match self.parse_str(strbuf)? {
+            Some(b'"') => match self.parse_str_with_capacity::<0>(strbuf)? {
                 Reference::Borrowed(s) => {
                     let raw = self.read.slice_ref(s.as_bytes()).as_faststr();
                     Ok(OwnedLazyValue::from_faststr(raw))
@@ -881,9 +884,47 @@ where
         check_visit!(self, vis.visit_dom_end())
     }
 
-    #[inline(always)]
+    /// Parses a JSON string body up to its closing `"` into a valid UTF-8 string.
+    ///
+    /// Unlike internal callers that always enter right after an ASCII `"`, external callers may
+    /// advance the reader arbitrarily, so this public entry point validates UTF-8 on the exact
+    /// returned slice before constructing `&str`.
+    #[inline]
     pub fn parse_str<'own>(&mut self, buf: &'own mut Vec<u8>) -> Result<Reference<'de, 'own, str>> {
-        self.parse_str_with_capacity::<0>(buf)
+        match self.parse_string_raw_with_capacity::<0>(buf) {
+            Ok(ParsedSlice::Copied(buf)) => {
+                if simdutf8::basic::from_utf8(buf.as_slice()).is_err() {
+                    if !self.cfg.utf8_lossy {
+                        return Err(Error::syntax(
+                            ErrorCode::InvalidUTF8,
+                            self.read.origin_input(),
+                            self.read.index(),
+                        ));
+                    }
+                    let repr = String::from_utf8_lossy(buf.as_slice()).into_owned();
+                    *buf = repr.into_bytes();
+                }
+                let slice = unsafe { from_utf8_unchecked(buf.as_slice()) };
+                Ok(Reference::Copied(slice))
+            }
+            Ok(ParsedSlice::Borrowed { slice, buf }) => match simdutf8::basic::from_utf8(slice) {
+                Ok(s) => Ok(Reference::Borrowed(s)),
+                Err(_) => {
+                    if !self.cfg.utf8_lossy {
+                        return Err(Error::syntax(
+                            ErrorCode::InvalidUTF8,
+                            self.read.origin_input(),
+                            self.read.index(),
+                        ));
+                    }
+                    let repr = String::from_utf8_lossy(slice).into_owned();
+                    *buf = repr.into_bytes();
+                    let s = unsafe { from_utf8_unchecked(buf.as_slice()) };
+                    Ok(Reference::Copied(s))
+                }
+            },
+            Err(e) => Err(e),
+        }
     }
 
     #[inline(always)]
@@ -2460,7 +2501,7 @@ where
                             let key = crate::util::utf8::from_utf8(raw_key.as_ref())?;
                             key_values.get_mut(key)
                         } else {
-                            let key = self.parse_str(strbuf)?;
+                            let key = self.parse_str_with_capacity::<0>(strbuf)?;
                             key_values.get_mut(key.deref())
                         };
                         self.parse_object_clo()?;

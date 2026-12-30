@@ -36,7 +36,7 @@ sonic-rs 是一个基于 SIMD 的高性能 JSON 库。它参考了其他开源�
 在 Cargo 依赖中添加 sonic-rs:
 ```
 [dependencies]
-sonic-rs = "0.3"
+sonic-rs = "0.5"
 ```
 
 ## 功能
