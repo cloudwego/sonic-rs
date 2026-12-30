@@ -248,7 +248,7 @@ impl<'de, R: Reader<'de>> Deserializer<R> {
                 visitor.visit_bool(false)
             }
             c @ b'-' | c @ b'0'..=b'9' => visit_number(&tri!(self.parser.parse_number(c)), visitor),
-            b'"' => match tri!(self.parser.parse_str(&mut self.scratch)) {
+            b'"' => match tri!(self.parser.parse_str_with_capacity::<0>(&mut self.scratch)) {
                 Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
                 Reference::Copied(s) => visitor.visit_str(s),
             },
@@ -632,7 +632,7 @@ impl<'de, 'a, R: Reader<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> 
         };
 
         let value = match peek {
-            b'"' => match tri!(self.parser.parse_str(&mut self.scratch)) {
+            b'"' => match tri!(self.parser.parse_str_with_capacity::<0>(&mut self.scratch)) {
                 Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
                 Reference::Copied(s) => visitor.visit_str(s),
             },
@@ -1237,7 +1237,10 @@ macro_rules! deserialize_numeric_key {
             }
 
             self.de.scratch.clear();
-            let key_ref = tri!(self.de.parser.parse_str(&mut self.de.scratch));
+            let key_ref = tri!(self
+                .de
+                .parser
+                .parse_str_with_capacity::<0>(&mut self.de.scratch));
             let key_str: &str = &key_ref;
             parse_escaped_number_key(key_str, visitor, $mode)
                 .map_err(|err| self.de.parser.fix_position(err))
@@ -1257,7 +1260,11 @@ where
         V: de::Visitor<'de>,
     {
         self.de.scratch.clear();
-        match tri!(self.de.parser.parse_str(&mut self.de.scratch)) {
+        match tri!(self
+            .de
+            .parser
+            .parse_str_with_capacity::<0>(&mut self.de.scratch))
+        {
             Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
             Reference::Copied(s) => visitor.visit_str(s),
         }
@@ -1294,7 +1301,10 @@ where
         }
         if has_escape {
             self.de.scratch.clear();
-            let key_ref = tri!(self.de.parser.parse_str(&mut self.de.scratch));
+            let key_ref = tri!(self
+                .de
+                .parser
+                .parse_str_with_capacity::<0>(&mut self.de.scratch));
             let key_str: &str = &key_ref;
             let res = match key_str {
                 "true" => visitor.visit_bool(true),

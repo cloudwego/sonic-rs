@@ -10,7 +10,7 @@ license       = "Apache-2.0"
 name          = "sonic-rs"
 readme        = "README.md"
 repository    = "https://github.com/cloudwego/sonic-rs"
-version       = "0.6.0"
+version       = "0.5.13"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -21,6 +21,7 @@ bytes        = "1.10"
 cfg-if       = "1.0"
 faststr      = { version = "0.2", features = ["serde"] }
 itoa         = "1.0"
+ref-cast     = "1.0"
 serde        = { version = "1.0", features = ["rc", "derive"] }
 simdutf8     = "0.1"
 sonic-number = { path = "./sonic-number", version = "0.1.4" }
@@ -34,7 +35,6 @@ bytes        = { version = "1.4", features = ["serde"] }
 chrono       = { version = "0.4", features = ["serde"] }
 encoding_rs  = "0.8"
 paste        = "1.0"
-ref-cast     = "1.0"
 schema       = { path = "./benchmarks/benches/schema" }
 serde_bytes  = "0.11"
 serde_derive = "1.0"

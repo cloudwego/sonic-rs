@@ -5,6 +5,7 @@ use std::{
 };
 
 use faststr::FastStr;
+use ref_cast::RefCast;
 use serde::ser::{SerializeMap, SerializeStruct};
 
 use super::value::HasEsc;
@@ -470,9 +471,7 @@ impl JsonValueMutTrait for OwnedLazyValue {
         }
 
         if let LazyPacked::Parsed(Parsed::LazyObject(_)) = &mut self.0 {
-            // SAFETY: `LazyObject` is `#[repr(transparent)]` over `OwnedLazyValue`, and we just
-            // verified `self.0` is `LazyPacked::Parsed(Parsed::LazyObject(_))`.
-            Some(unsafe { LazyObject::from_owned_mut(self) })
+            Some(LazyObject::ref_cast_mut(self))
         } else {
             None
         }
@@ -489,9 +488,7 @@ impl JsonValueMutTrait for OwnedLazyValue {
         }
 
         if let LazyPacked::Parsed(Parsed::LazyArray(_)) = &mut self.0 {
-            // SAFETY: `LazyArray` is `#[repr(transparent)]` over `OwnedLazyValue`, and we just
-            // verified `self.0` is `LazyPacked::Parsed(Parsed::LazyArray(_))`.
-            Some(unsafe { LazyArray::from_owned_mut(self) })
+            Some(LazyArray::ref_cast_mut(self))
         } else {
             None
         }
@@ -539,9 +536,7 @@ impl JsonContainerTrait for OwnedLazyValue {
         };
 
         if let Parsed::LazyArray(_) = parsed {
-            // SAFETY: `LazyArray` is `#[repr(transparent)]` over `OwnedLazyValue`, and we just
-            // verified `self` represents a `Parsed::LazyArray`.
-            Some(unsafe { LazyArray::from_owned_ref(self) })
+            Some(LazyArray::ref_cast(self))
         } else {
             None
         }
@@ -556,9 +551,7 @@ impl JsonContainerTrait for OwnedLazyValue {
         };
 
         if let Parsed::LazyObject(_) = parsed {
-            // SAFETY: `LazyObject` is `#[repr(transparent)]` over `OwnedLazyValue`, and we just
-            // verified `self` represents a `Parsed::LazyObject`.
-            Some(unsafe { LazyObject::from_owned_ref(self) })
+            Some(LazyObject::ref_cast(self))
         } else {
             None
         }
@@ -681,30 +674,20 @@ impl serde::ser::Serialize for OwnedLazyValue {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, RefCast)]
 #[repr(transparent)]
 pub struct LazyObject(OwnedLazyValue);
 
 impl Clone for LazyObject {
     fn clone(&self) -> Self {
-        Self::from((**self).clone())
-    }
-}
-
-impl LazyObject {
-    /// # Safety
-    /// Caller must ensure `v` represents a JSON object (either `Parsed::LazyObject` or `Raw` with
-    /// cached/parseable `Parsed::LazyObject`).
-    #[inline]
-    pub(crate) unsafe fn from_owned_ref(v: &OwnedLazyValue) -> &Self {
-        &*(v as *const OwnedLazyValue as *const Self)
-    }
-
-    /// # Safety
-    /// Caller must ensure `v.0` is `LazyPacked::Parsed(Parsed::LazyObject(_))`.
-    #[inline]
-    pub(crate) unsafe fn from_owned_mut(v: &mut OwnedLazyValue) -> &mut Self {
-        &mut *(v as *mut OwnedLazyValue as *mut Self)
+        match &self.0 .0 {
+            LazyPacked::Parsed(Parsed::LazyObject(obj)) => Self::from(obj.clone()),
+            LazyPacked::Raw(raw) if raw.get_type() == JsonType::Object => match raw.load() {
+                Ok(Parsed::LazyObject(obj)) => Self::from(obj.clone()),
+                _ => Self(self.0.clone()),
+            },
+            _ => Self(self.0.clone()),
+        }
     }
 }
 
@@ -726,6 +709,13 @@ impl std::ops::Deref for LazyObject {
 
 impl std::ops::DerefMut for LazyObject {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        if let LazyPacked::Raw(raw) = &mut self.0 .0 {
+            if raw.get_type() == JsonType::Object {
+                if let Ok(parsed) = raw.parse() {
+                    self.0 .0 = LazyPacked::Parsed(parsed);
+                }
+            }
+        }
         if let LazyPacked::Parsed(Parsed::LazyObject(obj)) = &mut self.0 .0 {
             obj
         } else {
@@ -754,11 +744,7 @@ impl LazyObject {
     }
 
     pub fn append_pair(&mut self, key: FastStr, value: OwnedLazyValue) {
-        if let LazyPacked::Parsed(Parsed::LazyObject(obj)) = &mut self.0 .0 {
-            obj.push((key, value));
-        } else {
-            unreachable!("must be a lazy object");
-        }
+        self.push((key, value));
     }
 }
 
@@ -774,30 +760,20 @@ impl From<LazyObject> for OwnedLazyValue {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, RefCast)]
 #[repr(transparent)]
 pub struct LazyArray(OwnedLazyValue);
 
 impl Clone for LazyArray {
     fn clone(&self) -> Self {
-        Self::from((**self).clone())
-    }
-}
-
-impl LazyArray {
-    /// # Safety
-    /// Caller must ensure `v` represents a JSON array (either `Parsed::LazyArray` or `Raw` with
-    /// cached/parseable `Parsed::LazyArray`).
-    #[inline]
-    pub(crate) unsafe fn from_owned_ref(v: &OwnedLazyValue) -> &Self {
-        &*(v as *const OwnedLazyValue as *const Self)
-    }
-
-    /// # Safety
-    /// Caller must ensure `v.0` is `LazyPacked::Parsed(Parsed::LazyArray(_))`.
-    #[inline]
-    pub(crate) unsafe fn from_owned_mut(v: &mut OwnedLazyValue) -> &mut Self {
-        &mut *(v as *mut OwnedLazyValue as *mut Self)
+        match &self.0 .0 {
+            LazyPacked::Parsed(Parsed::LazyArray(arr)) => Self::from(arr.clone()),
+            LazyPacked::Raw(raw) if raw.get_type() == JsonType::Array => match raw.load() {
+                Ok(Parsed::LazyArray(arr)) => Self::from(arr.clone()),
+                _ => Self(self.0.clone()),
+            },
+            _ => Self(self.0.clone()),
+        }
     }
 }
 
@@ -815,6 +791,13 @@ impl From<LazyArray> for OwnedLazyValue {
 
 impl std::ops::DerefMut for LazyArray {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        if let LazyPacked::Raw(raw) = &mut self.0 .0 {
+            if raw.get_type() == JsonType::Array {
+                if let Ok(parsed) = raw.parse() {
+                    self.0 .0 = LazyPacked::Parsed(parsed);
+                }
+            }
+        }
         if let LazyPacked::Parsed(Parsed::LazyArray(obj)) = &mut self.0 .0 {
             obj
         } else {
