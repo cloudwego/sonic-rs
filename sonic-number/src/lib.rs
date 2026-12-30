@@ -38,6 +38,11 @@ pub enum Error {
     FloatMustBeFinite,
 }
 
+#[inline(always)]
+fn signed_zero(negative: bool) -> ParserNumber {
+    ParserNumber::Float(f64::from_bits((negative as u64) << 63))
+}
+
 // Checked macros (with bounds check — safe for any buffer)
 macro_rules! match_digit {
     ($data:expr, $i:expr, $pattern:pat) => {
@@ -293,7 +298,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                     while is_digit!(data, *index) {
                         *index += 1;
                     }
-                    return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                    return Ok(signed_zero(negative));
                 }
 
                 // we calculate the first digit here for two reasons:
@@ -301,7 +306,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                 // 2. we only need parse at most 16 digits in parse_number_fraction
                 // and it is friendly for simd
                 if !is_digit!(data, *index) {
-                    return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                    return Ok(signed_zero(negative));
                 }
 
                 significant = digit!(data, *index);
@@ -334,7 +339,7 @@ pub fn parse_number(data: &[u8], index: &mut usize, negative: bool) -> Result<Pa
                 while is_digit!(data, *index) {
                     *index += 1;
                 }
-                return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                return Ok(signed_zero(negative));
             }
             _ => unreachable!("unreachable branch in parse_number_unchecked"),
         }
@@ -715,7 +720,7 @@ pub unsafe fn parse_number_unchecked(
                     while is_digit_u!(data, *index) {
                         *index += 1;
                     }
-                    return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                    return Ok(signed_zero(negative));
                 }
 
                 // we calculate the first digit here for two reasons:
@@ -723,7 +728,7 @@ pub unsafe fn parse_number_unchecked(
                 // 2. we only need parse at most 16 digits in parse_number_fraction
                 // and it is friendly for simd
                 if !is_digit_u!(data, *index) {
-                    return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                    return Ok(signed_zero(negative));
                 }
 
                 significant = digit_u!(data, *index);
@@ -756,7 +761,7 @@ pub unsafe fn parse_number_unchecked(
                 while is_digit_u!(data, *index) {
                     *index += 1;
                 }
-                return Ok(ParserNumber::Float(if negative { -0.0 } else { 0.0 }));
+                return Ok(signed_zero(negative));
             }
             _ => unreachable!("unreachable branch in parse_number_unchecked"),
         }
@@ -1104,9 +1109,13 @@ mod test {
     }
 
     #[test]
-    fn padded_and_checked_cancellation() {
+    fn padded_and_checked_zero_and_cancellation() {
         for (text, expected) in [
-            (std::format!("0.{}1e10000", "0".repeat(9999)), -1.0f64),
+            (std::string::String::from("0"), -0.0f64),
+            (std::string::String::from("0.0"), -0.0),
+            (std::string::String::from("0e10"), -0.0),
+            (std::string::String::from("0.00e-10"), -0.0),
+            (std::format!("0.{}1e10000", "0".repeat(9999)), -1.0),
             (std::format!("1{}e-10000", "0".repeat(10000)), -1.0),
         ] {
             let mut padded = text.as_bytes().to_vec();

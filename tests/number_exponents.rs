@@ -1,6 +1,22 @@
 use sonic_rs::from_str;
 
 #[test]
+fn signed_zero_bits() {
+    for text in [
+        "0", "0.0", "0e1", "0.00e-5", "-0", "-0.0", "-0e1", "-0.00e-5",
+    ] {
+        assert_eq!(
+            from_str::<f64>(text).unwrap().to_bits(),
+            text.parse::<f64>().unwrap().to_bits()
+        );
+        assert_eq!(
+            from_str::<f32>(text).unwrap().to_bits(),
+            text.parse::<f32>().unwrap().to_bits()
+        );
+    }
+}
+
+#[test]
 fn exponent_cancels_decimal_displacement() {
     for n in [9999, 10000, 10001] {
         for text in [

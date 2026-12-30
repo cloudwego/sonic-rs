@@ -350,9 +350,16 @@ impl<'a> Reader<'a> for Read<'a> {
     }
 
     fn check_invalid_utf8(&mut self) {
-        self.next_invalid_utf8 = match from_utf8(&self.origin_input()[self.index..]) {
+        // Stop at the first invalid byte. Rechecking the entire suffix for
+        // each ignored or binary field would make repeated errors quadratic.
+        #[cfg(miri)]
+        use std::str::from_utf8 as validate;
+
+        #[cfg(not(miri))]
+        use simdutf8::compat::from_utf8 as validate;
+        self.next_invalid_utf8 = match validate(&self.origin_input()[self.index..]) {
             Ok(_) => usize::MAX,
-            Err(e) => self.index + e.offset(),
+            Err(e) => self.index + e.valid_up_to(),
         };
     }
 
