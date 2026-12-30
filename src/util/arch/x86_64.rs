@@ -1,15 +1,20 @@
 use std::arch::x86_64::*;
 
-#[inline(always)]
+#[cfg_attr(
+    not(target_feature = "pclmulqdq"),
+    target_feature(enable = "pclmulqdq")
+)]
+#[cfg_attr(target_feature = "pclmulqdq", inline(always))]
+#[cfg_attr(not(target_feature = "pclmulqdq"), inline)]
 pub unsafe fn prefix_xor(bitmask: u64) -> u64 {
-    unsafe {
-        let all_ones = _mm_set1_epi8(-1i8);
-        let result = _mm_clmulepi64_si128(_mm_set_epi64x(0, bitmask as i64), all_ones, 0);
-        _mm_cvtsi128_si64(result) as u64
-    }
+    let all_ones = _mm_set1_epi8(-1i8);
+    let result = _mm_clmulepi64_si128(_mm_set_epi64x(0, bitmask as i64), all_ones, 0);
+    _mm_cvtsi128_si64(result) as u64
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_feature = "avx2"), target_feature(enable = "avx2"))]
+#[cfg_attr(target_feature = "avx2", inline(always))]
+#[cfg_attr(not(target_feature = "avx2"), inline)]
 pub unsafe fn get_nonspace_bits(data: &[u8; 64]) -> u64 {
     unsafe {
         let lo: std::arch::x86_64::__m256i = _mm256_loadu_si256(data.as_ptr() as *const __m256i);
