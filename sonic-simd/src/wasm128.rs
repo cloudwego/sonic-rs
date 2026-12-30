@@ -5,7 +5,7 @@ use core::{
 
 use super::{Mask, Simd};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd128i(v128);
 
@@ -47,7 +47,7 @@ impl Simd for Simd128i {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd128u(v128);
 
@@ -89,7 +89,7 @@ impl Simd for Simd128u {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Mask128(v128);
 

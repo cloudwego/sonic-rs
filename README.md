@@ -28,7 +28,7 @@ A fast Rust JSON library based on SIMD. It has some references to other open-sou
 
 3. Please add the compile options `-C target-cpu=native`
 
-4. Should enable `sanitize` feature to avoid false-positive if you are using LLVM-sanitizer in your program. Don't enable this feature in production, since it will cause 30% performance loss in serialize.
+4. `sanitize` feature is kept as a compatibility no-op; default builds are already LLVM-sanitizer safe.
 
 ## Quick to use sonic-rs
 

@@ -2,11 +2,11 @@ use core::arch::aarch64::*;
 
 use super::{bits::NeonBits, Mask, Simd};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd128u(uint8x16_t);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd128i(int8x16_t);
 
@@ -91,7 +91,7 @@ pub(crate) const BIT_MASK_TAB: [u8; 16] = [
     0x01u8, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80,
 ];
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Mask128(pub(crate) uint8x16_t);
 

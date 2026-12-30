@@ -2,15 +2,15 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use super::{Mask, Mask256, Simd, Simd256i, Simd256u};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd512u((Simd256u, Simd256u));
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Simd512i((Simd256i, Simd256i));
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Mask512((Mask256, Mask256));
 

@@ -91,6 +91,25 @@ mod tests {
     }
 
     #[test]
+    fn simd_and_mask_types_are_copy() {
+        fn assert_copy<T: Copy + Clone>() {}
+        fn assert_simd_copy<V: Simd + Copy + Clone>()
+        where
+            V::Mask: Copy + Clone,
+        {
+            assert_copy::<V>();
+            assert_copy::<V::Mask>();
+        }
+
+        assert_simd_copy::<u8x16>();
+        assert_simd_copy::<u8x32>();
+        assert_simd_copy::<u8x64>();
+        assert_simd_copy::<super::i8x16>();
+        assert_simd_copy::<super::i8x32>();
+        assert_simd_copy::<super::i8x64>();
+    }
+
+    #[test]
     fn before_follows_lane_order() {
         let mut buf = [0u8; 32];
         buf[3] = b'"';

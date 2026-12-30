@@ -2,13 +2,13 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 use super::{Mask, Simd};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Simd128i([i8; 16]);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Simd128u([u8; 16]);
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Mask128([u8; 16]);
 
 impl Simd for Simd128i {
